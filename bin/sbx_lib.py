@@ -109,6 +109,63 @@ def conf_get(key: str, default: str = "") -> str:
     return (values[0] if values else "") or default
 
 
+# ---- project root -----------------------------------------------------------
+# Config 'root': the directory, relative to the repo, where the project's own
+# tools run (e.g. 'contracts' for a Foundry project in contracts/). The gate runs
+# build/test/check/test_only there and hands them paths relative to it; atlas
+# extracts and traces there. Path patterns in the config stay repo-relative.
+
+
+def project_root() -> str:
+    """The config's 'root' ('' = the repo root), without leading/trailing slashes."""
+    return conf_get("root", "").strip().strip("/")
+
+
+def project_cwd() -> Path:
+    """The worktree's project root directory; dies if it doesn't exist."""
+    top = Path(git("rev-parse", "--show-toplevel"))
+    root = project_root()
+    path = top / root if root else top
+    if not path.is_dir():
+        die(f"config 'root = {root}' but {path} doesn't exist")
+    return path
+
+
+def from_root(path: str) -> str:
+    """A repo-relative path as the project's tools see it (relative to 'root')."""
+    root = project_root()
+    return os.path.relpath(path, root) if root else path
+
+
+def to_repo(path: str) -> str:
+    """A root-relative path back to repo-relative."""
+    root = project_root()
+    return os.path.normpath(os.path.join(root, path)) if root else path
+
+
+# ---- runs that ran nothing ----------------------------------------------------
+# A test runner that matches no test usually exits 0 ('forge test --match-path
+# <wrong path>' prints "No tests found" and succeeds), which would let a gate pass
+# on nothing. Config 'no_tests' (repeatable) lists the output that means "ran no
+# tests"; the defaults cover forge, pytest, vitest and jest.
+
+NO_TESTS_DEFAULT = [
+    "No tests found",
+    "No tests to run",
+    "no tests ran",
+    "No test files found",
+    "No tests found, exiting",
+]
+
+
+def ran_no_tests(output: str) -> str:
+    """The 'no tests' marker found in <output>, or ''."""
+    for marker in conf_all("no_tests") or NO_TESTS_DEFAULT:
+        if marker and marker in output:
+            return marker
+    return ""
+
+
 # ---- task and bus location --------------------------------------------------
 
 

@@ -50,6 +50,12 @@ def main() -> int:
     # Layer 2: the stack skills wired to this role.
     skills = lib.conf_get(f"skills.{role}")
     out.write(f"\n\n# Project specialization\n\nStack: {lib.conf_get('stack', 'generic')}.\n")
+    if lib.project_root():
+        out.write(
+            f"Project root: `{lib.project_root()}/`. The gate runs the build, tests and checks there (and hands "
+            "test paths relative to it); run the project's tools from there too. Paths in the config and the "
+            "bus stay repo-relative.\n"
+        )
     if skills:
         out.write(
             "\nThis project wires these skills to your role. Use them (invoke them with the Skill tool, or read "
