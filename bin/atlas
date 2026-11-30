@@ -175,6 +175,8 @@ class Extractor:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=self.timeout,
+            # Tests per forge run when tracing: -vvvv keeps every trace in memory.
+            env={**os.environ, "ATLAS_TRACE_BATCH": lib.conf_get("atlas_trace_batch", "4")},
         )
         if proc.returncode != 0:
             raise RuntimeError(f"extractor {args[0]} failed:\n{proc.stdout[-3000:]}")
