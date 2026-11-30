@@ -48,6 +48,11 @@
   .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .seg button { border: 0; background: var(--panel); color: var(--ink); padding: 6px 12px; cursor: pointer; font: inherit; }
   .seg button.on { background: var(--accent); color: #fff; }
+  .tabs { display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); padding: 8px 14px;
+                 cursor: pointer; font: inherit; font-weight: 600; display: inline-flex; gap: 6px; align-items: center; }
+  .tabs button.on { color: var(--ink); border-bottom-color: var(--accent); }
+  [hidden] { display: none !important; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-top: 16px; }
   section h3 { margin: 0 0 10px; font-size: 15px; display: flex; gap: 8px; align-items: center; }
   .empty { color: var(--muted); }
@@ -88,7 +93,7 @@ const dark = matchMedia("(prefers-color-scheme: dark)").matches;
 mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default", securityLevel: "strict",
                      flowchart: { useMaxWidth: false }, sequence: { useMaxWidth: false } });
 
-const state = { manifest: null, sel: null, diff: "cycle", shown: "" };
+const state = { manifest: null, sel: null, diff: "cycle", tab: "arch", shown: "" };
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
@@ -96,11 +101,13 @@ function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
   if (p.get("c")) { state.sel = p.get("c"); $("#follow").checked = false; }
   if (p.get("d")) state.diff = p.get("d");
+  if (p.get("t") === "seq") state.tab = "seq";
 }
 function writeHash() {
   const p = new URLSearchParams();
   if (!$("#follow").checked && state.sel) p.set("c", state.sel);
   if (state.diff !== "cycle") p.set("d", state.diff);
+  if (state.tab !== "arch") p.set("t", state.tab);
   history.replaceState(null, "", "#" + p.toString());
 }
 
@@ -189,17 +196,48 @@ async function show() {
   catch (e) { main.innerHTML = head + `<section><div class="err-box">Can't load view: ${esc(e)}</div></section>`; return; }
   const d = v.diffs[state.diff];
   const s = d.summary;
-  main.innerHTML = head + `
+  const tabs = `<nav class="tabs">
+      <button data-t="arch" class="${state.tab === "arch" ? "on" : ""}">Architecture
+        ${s.breaking ? `<span class="badge break">${s.breaking} breaking</span>` : `<span class="badge">api ${s.api_changes}</span>`}</button>
+      <button data-t="seq" class="${state.tab === "seq" ? "on" : ""}">Sequence diagrams <span class="badge">${v.sequences.length}</span></button></nav>`;
+  main.innerHTML = head + tabs + `
+    <div id="tab-arch" ${state.tab === "arch" ? "" : "hidden"}>
     <section id="s-api"><h3>External API changes <span class="badge">${s.api_changes}</span>
       ${s.breaking ? `<span class="badge break">${s.breaking} breaking</span>` : ""}</h3>${apiTable(d.api)}</section>
     <section id="s-borders"><h3>Module borders <span class="badge">head, colored by whole-task change</span></h3>${LEGEND}</section>
     <section id="s-graph"><h3>Dependency graph diff <span class="badge">${s.modules_touched} contracts touched</span></h3>${LEGEND}</section>
     <section id="s-imp"><h3>Impacted contracts <span class="badge">${s.symbols_touched} symbols</span></h3></section>
-    <section id="s-seq"><h3>Sequence diagrams <span class="badge">${v.sequences.length}</span></h3></section>`;
+    </div>
+    <div id="tab-seq" ${state.tab === "seq" ? "" : "hidden"}>
+    <section id="s-seq"><h3>Sequence diagrams <span class="badge">${v.sequences.length}</span>
+      <span class="badge">new tests this cycle, then scenarios</span></h3></section>
+    </div>`;
   bindSeg();
-  await diagram($("#s-borders"), v.borders);
-  await diagram($("#s-graph"), d.graph);
-  await diagram($("#s-imp"), d.impacted);
+  // Mermaid can't size diagrams inside a hidden tab: draw each tab when it's first shown.
+  const drawn = { arch: false, seq: false };
+  const draw = async (tab) => {
+    if (drawn[tab]) return;
+    drawn[tab] = true;
+    if (tab === "arch") {
+      await diagram($("#s-borders"), v.borders);
+      await diagram($("#s-graph"), d.graph);
+      await diagram($("#s-imp"), d.impacted);
+    } else {
+      await drawSequences(v);
+    }
+  };
+  document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
+    state.tab = b.dataset.t;
+    writeHash();
+    document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
+    $("#tab-arch").hidden = state.tab !== "arch";
+    $("#tab-seq").hidden = state.tab !== "seq";
+    draw(state.tab);
+  });
+  await draw(state.tab);
+}
+
+async function drawSequences(v) {
   const seqBox = $("#s-seq");
   if (!v.sequences.length) seqBox.insertAdjacentHTML("beforeend", '<p class="empty">No new tests this cycle and no scenarios configured.</p>');
   for (const [i, t] of v.sequences.entries()) {
@@ -213,7 +251,8 @@ async function show() {
     seqBox.appendChild(det);
     if (t.error) det.insertAdjacentHTML("beforeend", `<div class="err-box mono">${esc(t.error)}</div>`);
     if (t.reason) det.insertAdjacentHTML("beforeend", `<p class="meta mono">${esc(t.reason)}</p>`);
-    await diagram(det, t.mermaid);
+    if (det.open) await diagram(det, t.mermaid);
+    else det.addEventListener("toggle", () => diagram(det, t.mermaid), { once: true });
   }
 }
 

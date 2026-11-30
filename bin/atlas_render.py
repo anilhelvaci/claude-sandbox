@@ -64,8 +64,10 @@ def src_modules(model: dict) -> dict:
     return {n: m for n, m in model.get("modules", {}).items() if m.get("role") == "src"}
 
 
-def node_of(model: dict, name: str) -> str | None:
-    """The graph node a module is drawn as: itself (src), its package (external), or None (tests, scripts)."""
+def node_of(model: dict, name: str, kind: str = "") -> str | None:
+    """The graph node a module is drawn as: itself (src), or None (tests, scripts).
+    An external module is its package ('ext:lib/x'), except as a parent: what a
+    contract inherits is drawn exactly ('extc:Ownable', labeled with its package)."""
     m = model.get("modules", {}).get(name)
     if m is None:
         return None
@@ -73,15 +75,32 @@ def node_of(model: dict, name: str) -> str | None:
     if role == "src":
         return name
     if role == "external":
-        return "ext:" + package_of(m["path"])
+        return f"extc:{name}" if kind == "inherits" else "ext:" + package_of(m["path"])
     return None
+
+
+def is_ext(node: str) -> bool:
+    return node.startswith(("ext:", "extc:"))
+
+
+def ext_package(node: str, mods: dict) -> str:
+    if node.startswith("extc:"):
+        return package_of(mods.get(node[5:], {}).get("path", "")) or "external"
+    return node[4:]
+
+
+def ext_label(node: str, mods: dict) -> str:
+    """'ext:lib/x' -> 'lib/x'; 'extc:Ownable' -> 'Ownable · lib/x'."""
+    if node.startswith("extc:"):
+        return f"{node[5:].split('@')[0]} · {ext_package(node, mods)}"
+    return node[4:]
 
 
 def edge_set(model: dict) -> set[tuple[str, str, str]]:
     out = set()
     for e in model.get("edges", []):
-        a, b = node_of(model, e["from"]), node_of(model, e["to"])
-        if a and b and a != b and not a.startswith("ext:"):
+        a, b = node_of(model, e["from"]), node_of(model, e["to"], e["kind"])
+        if a and b and a != b and not is_ext(a):
             out.add((a, b, e["kind"]))
     return out
 
@@ -213,8 +232,8 @@ def storage_rows(module: str, old: list[dict], new: list[dict]) -> list[dict]:
 
 
 def node_label(model_mods: dict, node: str) -> str:
-    if node.startswith("ext:"):
-        return f'{mid(node)}[["{esc(node[4:])}"]]'
+    if is_ext(node):
+        return f'{mid(node)}[["{esc(ext_label(node, model_mods))}"]]'
     m = model_mods.get(node, {})
     kind = m.get("kind", "")
     tag = {"interface": "«interface» ", "library": "«library» "}.get(kind, "«abstract» " if m.get("abstract") else "")
@@ -232,7 +251,7 @@ def dependency_diff(base: dict, head: dict, mods: dict[str, dict]) -> str:
     if not touched and eb == eh:
         return ""
     for a, b, _ in eb ^ eh:
-        touched.update(x for x in (a, b) if not x.startswith("ext:"))
+        touched.update(x for x in (a, b) if not is_ext(x))
     nodes = set(touched)
     for a, b, _ in edges:
         if a in touched or b in touched:
@@ -240,7 +259,7 @@ def dependency_diff(base: dict, head: dict, mods: dict[str, dict]) -> str:
     all_mods = {**base.get("modules", {}), **head.get("modules", {})}
     lines = ["flowchart LR"]
     for n in sorted(nodes):
-        status = mods.get(n, {}).get("status", "same") if not n.startswith("ext:") else "ext"
+        status = mods.get(n, {}).get("status", "same") if not is_ext(n) else "ext"
         cls = {"same": "ctx", "ext": "ext"}.get(status, status)
         lines.append(f"  {node_label(all_mods, n)}:::{cls}")
     styles = []
@@ -264,7 +283,7 @@ def borders(head: dict, status: dict[str, str]) -> str:
     groups: dict[str, list[str]] = {}
     for n, m in mods.items():
         groups.setdefault(group_of(m["path"]), []).append(n)
-    exts = sorted({x for pair in pairs for x in pair if x.startswith("ext:")})
+    exts = sorted({x for pair in pairs for x in pair if is_ext(x)})
     lines = ["flowchart LR"]
     for i, (g, names) in enumerate(sorted(groups.items())):
         lines.append(f'  subgraph g{i}["{esc(g)}"]')
@@ -273,10 +292,10 @@ def borders(head: dict, status: dict[str, str]) -> str:
         lines.append("  end")
     if exts:
         lines.append('  subgraph gext["external"]')
-        lines.extend(f"    {node_label(mods, x)}:::ext" for x in exts)
+        lines.extend(f"    {node_label(head.get('modules', {}), x)}:::ext" for x in exts)
         lines.append("  end")
     for (a, b), kinds in sorted(pairs.items()):
-        crossing = b.startswith("ext:") or group_of(mods[a]["path"]) != group_of(mods.get(b, {}).get("path", ""))
+        crossing = is_ext(b) or group_of(mods[a]["path"]) != group_of(mods.get(b, {}).get("path", ""))
         lines.append(f"  {mid(a)} {'==>' if crossing else '-->'}|{esc(', '.join(sorted(kinds)))}| {mid(b)}")
     return "\n".join(lines + ["  " + c for c in CLASSDEFS])
 
@@ -287,7 +306,7 @@ def borders_by_dir(head: dict, touched: set[str]) -> str:
     count: dict[tuple[str, str], int] = {}
     for a, b, _ in edge_set(head):
         ga = group_of(mods[a]["path"])
-        gb = b[4:] if b.startswith("ext:") else group_of(mods.get(b, {}).get("path", ""))
+        gb = ext_package(b, head.get("modules", {})) if is_ext(b) else group_of(mods.get(b, {}).get("path", ""))
         if ga != gb:
             count[(ga, gb)] = count.get((ga, gb), 0) + 1
     hot = {group_of(mods[n]["path"]) for n in touched if n in mods}
@@ -344,9 +363,9 @@ def impacted(base: dict, head: dict, mods: dict[str, dict]) -> str:
         lines.append("  }")
         styles.append(f"  style {mid(n)} {STYLE[d['status']]}")
     for n in sorted(neighbors):
-        label = n[4:] if n.startswith("ext:") else n.split("@")[0]
+        label = ext_label(n, {**base.get("modules", {}), **head.get("modules", {})}) if is_ext(n) else n.split("@")[0]
         lines.append(f'  class {mid(n)}["{esc(label)}"]')
-        styles.append(f"  style {mid(n)} {STYLE['ext' if n.startswith('ext:') else 'same']}")
+        styles.append(f"  style {mid(n)} {STYLE['ext' if is_ext(n) else 'same']}")
     return "\n".join(lines + rels + styles)
 
 
