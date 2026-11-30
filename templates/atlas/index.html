@@ -196,10 +196,11 @@ async function show() {
   catch (e) { main.innerHTML = head + `<section><div class="err-box">Can't load view: ${esc(e)}</div></section>`; return; }
   const d = v.diffs[state.diff];
   const s = d.summary;
+  const seqs = sequencesFor(v, state.diff);
   const tabs = `<nav class="tabs">
       <button data-t="arch" class="${state.tab === "arch" ? "on" : ""}">Architecture
         ${s.breaking ? `<span class="badge break">${s.breaking} breaking</span>` : `<span class="badge">api ${s.api_changes}</span>`}</button>
-      <button data-t="seq" class="${state.tab === "seq" ? "on" : ""}">Sequence diagrams <span class="badge">${v.sequences.length}</span></button></nav>`;
+      <button data-t="seq" class="${state.tab === "seq" ? "on" : ""}">Sequence diagrams <span class="badge">${seqs.length}</span></button></nav>`;
   main.innerHTML = head + tabs + `
     <div id="tab-arch" ${state.tab === "arch" ? "" : "hidden"}>
     <section id="s-api"><h3>External API changes <span class="badge">${s.api_changes}</span>
@@ -209,8 +210,8 @@ async function show() {
     <section id="s-imp"><h3>Impacted contracts <span class="badge">${s.symbols_touched} symbols</span></h3></section>
     </div>
     <div id="tab-seq" ${state.tab === "seq" ? "" : "hidden"}>
-    <section id="s-seq"><h3>Sequence diagrams <span class="badge">${v.sequences.length}</span>
-      <span class="badge">new tests this cycle, then scenarios</span></h3></section>
+    <section id="s-seq"><h3>Sequence diagrams <span class="badge">${seqs.length}</span>
+      <span class="badge">${state.diff === "task" ? "every test new in this task, then scenarios" : "new tests this cycle, then scenarios"}</span></h3></section>
     </div>`;
   bindSeg();
   // Mermaid can't size diagrams inside a hidden tab: draw each tab when it's first shown.
@@ -223,7 +224,7 @@ async function show() {
       await diagram($("#s-graph"), d.graph);
       await diagram($("#s-imp"), d.impacted);
     } else {
-      await drawSequences(v);
+      await drawSequences(seqs);
     }
   };
   document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
@@ -237,16 +238,33 @@ async function show() {
   await draw(state.tab);
 }
 
-async function drawSequences(v) {
+// Which tests a diff shows: 'this cycle' = new this cycle + scenarios, 'whole task' =
+// new anywhere in the task + scenarios. Views built before tags existed only know 'new'.
+function tagsOf(t) {
+  if (t.tags) return t.tags;
+  return t.why === "new" ? ["cycle", "task"] : t.why === "scenario" ? ["scenario"] : [];
+}
+function labelOf(tags) {
+  if (tags.includes("cycle")) return "new this cycle";
+  if (tags.includes("task")) return "earlier this task";
+  return "scenario";
+}
+function sequencesFor(v, diff) {
+  const rank = (t) => { const g = tagsOf(t); return g.includes("cycle") ? 0 : g.includes("task") ? 1 : 2; };
+  return v.sequences.filter((t) => { const g = tagsOf(t); return g.includes(diff) || g.includes("scenario"); })
+    .sort((a, b) => rank(a) - rank(b) || a.test.localeCompare(b.test));
+}
+
+async function drawSequences(seqs) {
   const seqBox = $("#s-seq");
-  if (!v.sequences.length) seqBox.insertAdjacentHTML("beforeend", '<p class="empty">No new tests this cycle and no scenarios configured.</p>');
-  for (const [i, t] of v.sequences.entries()) {
+  if (!seqs.length) seqBox.insertAdjacentHTML("beforeend", '<p class="empty">No new tests here and no scenarios configured.</p>');
+  for (const [i, t] of seqs.entries()) {
     const det = document.createElement("details");
     det.className = "seq";
     det.open = i < 3;
     const ok = t.status === "Success";
     det.innerHTML = `<summary><span class="mono">${esc(t.test)}</span>
-      <span class="badge ${t.why === "new" ? "new" : ""}">${esc(t.why || "test")}</span>
+      <span class="badge ${tagsOf(t).includes("cycle") ? "new" : ""}">${esc(labelOf(tagsOf(t)))}</span>
       <span class="badge ${ok ? "" : "err"}">${esc(t.status)}</span></summary>`;
     seqBox.appendChild(det);
     if (t.error) det.insertAdjacentHTML("beforeend", `<div class="err-box mono">${esc(t.error)}</div>`);

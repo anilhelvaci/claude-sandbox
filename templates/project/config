@@ -54,7 +54,8 @@ max_rounds = 4
 # tests. Built in the background from 'stack' (solidity: Slither + forge traces); no
 # LLM, and the next cycle never waits for it.
 # scenarios: tests redrawn every cycle (same pattern rules as test_paths), on top of
-# the cycle's new or changed tests; atlas_max_traces caps the diagrams per cycle.
+# the new or changed tests (this cycle's, and the whole task's); atlas_max_traces caps
+# each of those three groups.
 atlas = on
 # scenarios = test/integration/
 atlas_max_traces = 10

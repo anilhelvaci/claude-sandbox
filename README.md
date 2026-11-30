@@ -217,8 +217,9 @@ sbx view proto vault          # one page per task; follows new cycles as they la
 - **Dependency graph diff**: the touched contracts and their neighbors; edges
   (`is`, `uses`, `calls`, `new`) green when added, red dashed when removed.
 - **Impacted contracts**: a class diagram with each method marked NEW, CHANGED or REMOVED.
-- **Sequence diagrams**: tests new or changed this cycle, then every test matching the
-  config's `scenarios`, each traced through `forge test --json -vvvv` (calls between
+- **Sequence diagrams** (own tab): tests new or changed this cycle ("this cycle") or
+  anywhere in the task ("whole task"), then every test matching the config's
+  `scenarios`, each traced through `forge test --json -vvvv` (calls between
   contracts named by `vm.label`, emitted events, reverts with their error).
 
 Everything is extracted, not written by a model: Slither for structure, ABI and storage,

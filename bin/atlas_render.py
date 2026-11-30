@@ -441,6 +441,17 @@ def diff_section(base: dict, head: dict, base_sha: str) -> dict:
     }
 
 
+def why_label(tags) -> str:
+    """Older views stored one reason string ('new' | 'scenario'); newer ones a tag list."""
+    if isinstance(tags, str):
+        return tags
+    if "cycle" in tags:
+        return "new"
+    if "task" in tags:
+        return "earlier this task"
+    return "scenario" if "scenario" in tags else ""
+
+
 def render_view(head: dict, cycle_base: dict, task_base: dict, traces: list[dict], meta: dict) -> dict:
     task = diff_section(task_base, head, meta.get("task_base", ""))
     cycle = diff_section(cycle_base, head, meta.get("cycle_base", ""))
@@ -454,7 +465,10 @@ def render_view(head: dict, cycle_base: dict, task_base: dict, traces: list[dict
                 "test": t["test"],
                 "status": t.get("status"),
                 "reason": t.get("reason"),
-                "why": reasons.get(t["test"], ""),
+                # tags: cycle (new this cycle), task (new this task), scenario; the
+                # page shows cycle+scenario for 'this cycle', task+scenario for 'whole task'.
+                "tags": reasons.get(t["test"], []),
+                "why": why_label(reasons.get(t["test"], [])),
                 "mermaid": sequence(t),
                 "error": t.get("error", ""),
             }
