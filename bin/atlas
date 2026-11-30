@@ -199,14 +199,14 @@ def tests_of(model: dict) -> dict[str, set[tuple[str, str]]]:
 
 def pick_tests(
     head: dict, cycle_base: dict, task_base: dict, cycle_files: list[str]
-) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """Which tests get a sequence diagram, each tagged with why:
+) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
+    """Which tests get a sequence diagram (all of them: no cap), each tagged with why:
       cycle     new or changed since the cycle base (in the cycle's red test files, if known)
       task      new or changed since the task base (what 'whole task' shows)
       scenario  matches the config's 'scenarios'
-    Each group is capped at atlas_max_traces on its own, so a long task doesn't
-    crowd out this cycle. Returns ({path: ["C.test"]}, {"<path>:C.test": [tags]})."""
-    limit = int(lib.conf_get("atlas_max_traces", "10"))
+    Also which tests were removed (at the base, gone at head; a rename is one removed
+    and one new). Returns ({path: ["C.test"]}, {"<path>:C.test": [tags]},
+    {"cycle": [keys], "task": [keys]})."""
     now = tests_of(head)
     scen = patterns("scenarios", "")
 
@@ -226,17 +226,18 @@ def pick_tests(
     }
     tags: dict[str, list[str]] = {}
     for tag, keys in groups.items():
-        for key in keys[:limit]:
+        for key in keys:
             tags.setdefault(key, []).append(tag)
-    # A test in this cycle is in the task too, even past the task group's cap.
-    for key in groups["cycle"][:limit]:
-        if key in groups["task"] and "task" not in tags[key]:
-            tags[key].append("task")
     wanted: dict[str, list[str]] = {}
     for key in tags:
         path, test = key.rsplit(":", 1)
         wanted.setdefault(path, []).append(test)
-    return wanted, tags
+
+    def removed_since(base: dict) -> list[str]:
+        here = {f"{p}:{t}" for p, ts in now.items() for t, _ in ts}
+        return sorted(f"{p}:{t}" for p, ts in tests_of(base).items() for t, _ in ts if f"{p}:{t}" not in here)
+
+    return wanted, tags, {"cycle": removed_since(cycle_base), "task": removed_since(task_base)}
 
 
 # ---- build ------------------------------------------------------------------
@@ -321,7 +322,7 @@ def cmd_build(args: list[str]) -> int:
         m_head = model_for(head, top, ex, cache, keep)
         m_cycle = model_for(cycle_base, top, ex, cache, keep)
         m_task = model_for(task_base, top, ex, cache, keep)
-        wanted, reasons = pick_tests(m_head, m_cycle, m_task, cycle_files)
+        wanted, reasons, removed = pick_tests(m_head, m_cycle, m_task, cycle_files)
         traces: list[dict] = []
         if wanted:
             keep[head] = keep.get(head) or snapshot(head, top)
@@ -338,6 +339,7 @@ def cmd_build(args: list[str]) -> int:
             "stack": stack,
             "generated_at": lib.now(),
             "trace_reasons": reasons,
+            "tests_removed": removed,
         }
         view = render.render_view(m_head, m_cycle, m_task, traces, meta)
         write_json(out / "view.json", view)
@@ -407,13 +409,13 @@ COMMANDS = [
           dependency diff        touched contracts + neighbors, edges colored by change
           impacted contracts     class diagram, methods marked NEW / CHANGED / REMOVED
           sequence diagrams      tests new/changed this cycle, and since the task base, then
-                                 the 'scenarios' tests (each group capped at atlas_max_traces)
+                                 the 'scenarios' tests (all of them), and tests removed
 
         Defaults: head = HEAD; cycle base = the open cycle's (or the turn's) base; task
         base = recorded by 'bus init'. --tests limits "new tests" to those files (the bus
         passes the cycle's red test files). The bus runs this in the background when a
         cycle closes; a breaking API change also lands in the maintainer's inbox.
-        Config: atlas (on|off), atlas_python, atlas_max_traces, atlas_timeout,
+        Config: atlas (on|off), atlas_python, atlas_timeout,
         scenarios, atlas_external, atlas_scripts.
         """,
         cmd_build,

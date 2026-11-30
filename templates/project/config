@@ -54,11 +54,10 @@ max_rounds = 4
 # tests. Built in the background from 'stack' (solidity: Slither + forge traces); no
 # LLM, and the next cycle never waits for it.
 # scenarios: tests redrawn every cycle (same pattern rules as test_paths), on top of
-# the new or changed tests (this cycle's, and the whole task's); atlas_max_traces caps
-# each of those three groups.
+# the new or changed tests (this cycle's, and the whole task's). Every one is drawn,
+# and tests removed since the base are listed.
 atlas = on
 # scenarios = test/integration/
-atlas_max_traces = 10
 # atlas_external = lib/ node_modules/     collapsed to one node per package
 # atlas_python = ~/.venvs/slither/bin/python
 # atlas_timeout = 1800

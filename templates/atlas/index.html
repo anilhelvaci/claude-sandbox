@@ -53,6 +53,8 @@
                  cursor: pointer; font: inherit; font-weight: 600; display: inline-flex; gap: 6px; align-items: center; }
   .tabs button.on { color: var(--ink); border-bottom-color: var(--accent); }
   [hidden] { display: none !important; }
+  .removed { border: 1px solid var(--removed); border-radius: 8px; padding: 10px 12px; margin: 4px 0 12px; }
+  .removed ul { margin: 6px 0 0; padding-left: 18px; }
   section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-top: 16px; }
   section h3 { margin: 0 0 10px; font-size: 15px; display: flex; gap: 8px; align-items: center; }
   .empty { color: var(--muted); }
@@ -197,10 +199,12 @@ async function show() {
   const d = v.diffs[state.diff];
   const s = d.summary;
   const seqs = sequencesFor(v, state.diff);
+  const removed = (v.tests_removed || {})[state.diff] || [];
   const tabs = `<nav class="tabs">
       <button data-t="arch" class="${state.tab === "arch" ? "on" : ""}">Architecture
         ${s.breaking ? `<span class="badge break">${s.breaking} breaking</span>` : `<span class="badge">api ${s.api_changes}</span>`}</button>
-      <button data-t="seq" class="${state.tab === "seq" ? "on" : ""}">Sequence diagrams <span class="badge">${seqs.length}</span></button></nav>`;
+      <button data-t="seq" class="${state.tab === "seq" ? "on" : ""}">Sequence diagrams <span class="badge">${seqs.length}</span>
+        ${removed.length ? `<span class="badge break">${removed.length} removed</span>` : ""}</button></nav>`;
   main.innerHTML = head + tabs + `
     <div id="tab-arch" ${state.tab === "arch" ? "" : "hidden"}>
     <section id="s-api"><h3>External API changes <span class="badge">${s.api_changes}</span>
@@ -211,7 +215,10 @@ async function show() {
     </div>
     <div id="tab-seq" ${state.tab === "seq" ? "" : "hidden"}>
     <section id="s-seq"><h3>Sequence diagrams <span class="badge">${seqs.length}</span>
-      <span class="badge">${state.diff === "task" ? "every test new in this task, then scenarios" : "new tests this cycle, then scenarios"}</span></h3></section>
+      <span class="badge">${state.diff === "task" ? "every test new in this task, then scenarios" : "new tests this cycle, then scenarios"}</span></h3>
+      ${removed.length ? `<div class="removed"><b>${removed.length} test${removed.length > 1 ? "s" : ""} removed
+        ${state.diff === "task" ? "during this task" : "this cycle"}</b> (present at the base, gone at head; a rename shows here and as new):
+        <ul>${removed.map((k) => `<li class="mono">${esc(k)}</li>`).join("")}</ul></div>` : ""}</section>
     </div>`;
   bindSeg();
   // Mermaid can't size diagrams inside a hidden tab: draw each tab when it's first shown.
