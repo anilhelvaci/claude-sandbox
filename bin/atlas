@@ -207,15 +207,43 @@ def model_for(sha: str, top: str, ex: Extractor, cache: Path, keep: dict[str, st
 
 
 def tests_of(model: dict) -> dict[str, set[tuple[str, str]]]:
-    """path -> {("<Contract>.<test>", body hash)} for runnable test files. A test is
-    listed under the contract that declares it (inherited copies aren't redrawn)."""
+    """path -> {("<Contract>.<test>", body hash)} for runnable test files.
+
+    A concrete test contract runs the tests it declares plus those of its abstract
+    ancestors (a shared abstract base with concrete suites per token is common);
+    tests a concrete parent declares run in that parent, so they aren't repeated
+    under its children."""
+    mods = model.get("modules", {})
+    parents: dict[str, list[str]] = {}
+    for e in model.get("edges", []):
+        if e["kind"] == "inherits":
+            parents.setdefault(e["from"], []).append(e["to"])
+
+    def declared(name: str) -> dict[str, str]:
+        return {
+            s["name"]: s.get("hash", "")
+            for s in mods.get(name, {}).get("symbols", {}).values()
+            if s["kind"] == "function" and s["name"].startswith("test") and s["visibility"] in ("public", "external")
+        }
+
+    def from_abstract_ancestors(name: str, seen: set[str]) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for p in parents.get(name, []):
+            if p in seen or not mods.get(p, {}).get("abstract"):
+                continue
+            seen.add(p)
+            found.update(from_abstract_ancestors(p, seen))
+            found.update(declared(p))
+        return found
+
     out: dict[str, set[tuple[str, str]]] = {}
-    for cname, m in model.get("modules", {}).items():
+    for cname, m in mods.items():
         if m.get("role") != "test" or m.get("abstract") or not lib.is_runnable_test(m["path"]):
             continue
-        for s in m["symbols"].values():
-            if s["kind"] == "function" and s["name"].startswith("test") and s["visibility"] in ("public", "external"):
-                out.setdefault(m["path"], set()).add((f"{cname.split('@')[0]}.{s['name']}", s.get("hash", "")))
+        tests = from_abstract_ancestors(cname, set())
+        tests.update(declared(cname))  # an override wins
+        for name, h in tests.items():
+            out.setdefault(m["path"], set()).add((f"{cname.split('@')[0]}.{name}", h))
     return out
 
 
@@ -244,7 +272,14 @@ def pick_tests(
     groups = {
         "cycle": changed_since(cycle_base, cycle_files),
         "task": changed_since(task_base, []),
-        "scenario": [f"{p}:{t}" for p in sorted(now) if scen and path_matches(p, scen) for t, _ in sorted(now[p])],
+        # 'scenarios' is repo-relative like every path pattern, but a root-relative
+        # pattern (test/E2e.t.sol with root = contracts) is an easy slip: accept both.
+        "scenario": [
+            f"{p}:{t}"
+            for p in sorted(now)
+            if scen and (path_matches(p, scen) or path_matches(lib.from_root(p), scen))
+            for t, _ in sorted(now[p])
+        ],
     }
     tags: dict[str, list[str]] = {}
     for tag, keys in groups.items():
