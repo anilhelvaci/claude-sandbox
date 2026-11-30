@@ -344,6 +344,8 @@ setups.
 | Key | Meaning |
 |---|---|
 | `stack` | A name for the stack, shown to agents and seats (default `generic`) |
+| `root` | Where the project's tools run, relative to the repo, e.g. `contracts` for a Foundry project in `contracts/`. `build`, `test`, `check` and `test_only` run there and get test paths relative to it; atlas extracts there. Path patterns (`test_paths`, `protected`...) stay repo-relative. Default: the repo root |
+| `no_tests` | Output that means a test run ran nothing (repeatable; defaults cover forge, pytest, vitest, jest). Such a run fails the gate whatever its exit code |
 | `test_paths` | Paths the tester owns. Ending in `/` means a prefix; otherwise a glob (`*` crosses `/`) |
 | `protected` | Paths no agent may change |
 | `scratch` | Paths the gate ignores (agent notes, reports) |

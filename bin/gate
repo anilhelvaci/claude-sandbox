@@ -36,15 +36,35 @@ def indented_tail(log: Path, lines: int) -> None:
 
 
 def run_logged(cmd: str, log: Path) -> bool:
-    """Run a config command with bash, output to <log>; True on success."""
+    """Run a config command with bash in the project root (config 'root'), output
+    to <log>; True on success."""
     with open(log, "w") as out:
-        return subprocess.run(["bash", "-c", cmd], stdout=out, stderr=subprocess.STDOUT).returncode == 0
+        return (
+            subprocess.run(["bash", "-c", cmd], stdout=out, stderr=subprocess.STDOUT, cwd=lib.project_cwd()).returncode
+            == 0
+        )
 
 
-def run_step(name: str, cmd: str) -> bool:
-    """Run a config command, log it, report ok/FAIL (with the log's tail on failure)."""
+def no_tests_fail(what: str, log: Path) -> bool:
+    """True (after reporting it) if the run in <log> ran no tests: a wrong path or
+    'root' would otherwise pass (or 'fail as required') on nothing."""
+    marker = lib.ran_no_tests(log.read_text(errors="replace"))
+    if not marker:
+        return False
+    print(
+        f"  FAIL  {what}: ran no tests (output says '{marker}'); check the path, 'test_only' and 'root'  (log: {log})"
+    )
+    indented_tail(log, 8)
+    return True
+
+
+def run_step(name: str, cmd: str, tests: bool = False) -> bool:
+    """Run a config command, log it, report ok/FAIL (with the log's tail on failure).
+    tests=True also fails a run that ran no tests."""
     log = log_dir() / f"{lib.stamp()}-{name}.log"
     if run_logged(cmd, log):
+        if tests and no_tests_fail(name, log):
+            return False
         print(f"  ok    {name}: {cmd}")
         return True
     print(f"  FAIL  {name}: {cmd}  (log: {log})")
@@ -65,6 +85,8 @@ def check_one(expect: str, what: str, cmd: str) -> bool:
     """Run one test command; it must 'pass' or 'fail' as <expect>ed."""
     log = log_dir() / f"{lib.stamp()}-test.log"
     got = "pass" if run_logged(cmd, log) else "fail"
+    if no_tests_fail(what, log):
+        return False
     if got == expect:
         print(f"  ok    {what}: {PRESENT[got]} as required")
         if expect == "fail":
@@ -80,7 +102,8 @@ def run_tests(expect: str, files: list[str]) -> bool:
     """Run the config's 'test_only' on <files>.
 
     With {file} in the template every file runs (and must meet <expect>) on its
-    own; with {files} they run once, together.
+    own; with {files} they run once, together. Paths are relative to the project
+    root (config 'root'), where the command runs.
     """
     template = lib.conf_get("test_only")
     if not template:
@@ -88,9 +111,9 @@ def run_tests(expect: str, files: list[str]) -> bool:
     ok = True
     if "{file}" in template:
         for f in files:
-            ok = check_one(expect, f, template.replace("{file}", shlex.quote(f))) and ok
+            ok = check_one(expect, f, template.replace("{file}", shlex.quote(lib.from_root(f)))) and ok
     elif "{files}" in template:
-        quoted = "".join(shlex.quote(f) + " " for f in files)
+        quoted = "".join(shlex.quote(lib.from_root(f)) + " " for f in files)
         ok = check_one(expect, " ".join(files), template.replace("{files}", quoted))
     else:
         lib.die("'test_only' must contain {file} or {files}")
@@ -166,7 +189,7 @@ def cmd_green(args: list[str]) -> int:
     ok = True
     if build:
         ok = run_step("build", build) and ok
-    ok = run_step("test", test) and ok
+    ok = run_step("test", test, tests=True) and ok
     for check in lib.conf_all("check"):
         if check:
             ok = run_step("check", check) and ok
@@ -289,6 +312,12 @@ COMMANDS = [
         Runs, from the config, 'build' (if set), then 'test' (required), then every
         'check' line, each logged separately. All of them run even after a failure,
         so you see every problem at once. A failure prints the last 20 lines of its log.
+
+        Every config command (here and in red/defensive/prover) runs in the project
+        root, config 'root' (default: the repo root), and test paths reach 'test_only'
+        relative to it. A test run whose output says it ran no tests (config
+        'no_tests'; defaults cover forge, pytest, vitest, jest) fails, whatever its
+        exit code: a wrong path must not pass on nothing.
         """,
         cmd_green,
     ),

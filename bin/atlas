@@ -107,8 +107,10 @@ def path_matches(path: str, pats: list[str]) -> bool:
     return False
 
 
-def role_of(path: str) -> str:
-    if path.startswith("..") or os.path.isabs(path) or path_matches(path, patterns("atlas_external", EXTERNAL_DEFAULT)):
+def role_of(path: str, rel: str) -> str:
+    """<path> is repo-relative (the config's test_paths/scenarios patterns), <rel>
+    relative to the project root (atlas_external: lib/, node_modules/)."""
+    if rel.startswith("..") or os.path.isabs(rel) or path_matches(rel, patterns("atlas_external", EXTERNAL_DEFAULT)):
         return "external"
     if lib.is_test_path(path):
         return "test"
@@ -118,8 +120,12 @@ def role_of(path: str) -> str:
 
 
 def annotate(model: dict) -> dict:
+    """Roles, and repo-relative paths: the extractor's are relative to the project root."""
     for m in model.get("modules", {}).values():
-        m["role"] = role_of(m["path"])
+        rel = m["path"]
+        inside = not (rel.startswith("..") or os.path.isabs(rel))
+        m["path"] = lib.to_repo(rel) if inside else rel
+        m["role"] = role_of(m["path"], rel)
     return model
 
 
@@ -137,8 +143,10 @@ def snapshot(sha: str, top: str) -> str:
         raise RuntimeError(f"git archive {sha[:10]} failed")
     tree = lib.git("-C", top, "ls-tree", "-r", "-z", sha, quiet=True, check=False)
     links = [e.split("\t", 1)[1] for e in tree.split("\0") if e.startswith("160000 ")]
-    if os.path.isdir(os.path.join(top, "node_modules")):
-        links.append("node_modules")
+    root = lib.project_root()
+    for nm in {"node_modules", os.path.join(root, "node_modules") if root else "node_modules"}:
+        if os.path.isdir(os.path.join(top, nm)):
+            links.append(nm)
     for rel in links:
         src, dst = os.path.join(top, rel), os.path.join(tmp, rel)
         if not os.path.exists(src):
@@ -172,12 +180,26 @@ class Extractor:
             raise RuntimeError(f"extractor {args[0]} failed:\n{proc.stdout[-3000:]}")
 
 
+def cache_file(cache: Path, sha: str) -> Path:
+    """A commit's raw model; keyed by the project root too (it changes what's extracted)."""
+    root = lib.project_root()
+    return cache / (f"{sha}.json" if not root else f"{sha}--{root.replace('/', '_')}.json")
+
+
+def in_root(snap: str) -> str:
+    """The project root inside a snapshot."""
+    path = os.path.join(snap, lib.project_root()) if lib.project_root() else snap
+    if not os.path.isdir(path):
+        raise RuntimeError(f"config 'root = {lib.project_root()}' isn't a directory in this commit")
+    return path
+
+
 def model_for(sha: str, top: str, ex: Extractor, cache: Path, keep: dict[str, str]) -> dict:
     """The model at <sha>, from the cache when possible. keep[sha] holds the snapshot dir if one was made."""
-    cached = cache / f"{sha}.json"
+    cached = cache_file(cache, sha)
     if not cached.exists():
         keep[sha] = keep.get(sha) or snapshot(sha, top)
-        ex.run("model", keep[sha], str(cached))
+        ex.run("model", in_root(keep[sha]), str(cached))
     return annotate(read_json(cached, {"modules": {}, "edges": []}))
 
 
@@ -332,11 +354,19 @@ def cmd_build(args: list[str]) -> int:
         traces: list[dict] = []
         if wanted:
             keep[head] = keep.get(head) or snapshot(head, top)
-            write_json(out / "wanted.json", wanted)
+            # forge runs in the project root: hand it root-relative paths, map them back after.
+            write_json(out / "wanted.json", {lib.from_root(p): ts for p, ts in wanted.items()})
             ex.run(
-                "traces", keep[head], str(cache / f"{head}.json"), str(out / "wanted.json"), str(out / "traces.json")
+                "traces",
+                in_root(keep[head]),
+                str(cache_file(cache, head)),
+                str(out / "wanted.json"),
+                str(out / "traces.json"),
             )
             traces = read_json(out / "traces.json", [])
+            for t in traces:
+                path, sep, rest = t["test"].partition(":")
+                t["test"] = lib.to_repo(path) + sep + rest
         meta = {
             "id": entry["id"],
             "head": head,
