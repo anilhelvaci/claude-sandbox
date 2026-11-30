@@ -293,6 +293,12 @@ def cmd_build(args: list[str]) -> int:
     manifest = Manifest()
 
     def reserve(data):
+        # Same head and bases as an existing view: rebuild it in place (newer atlas,
+        # a retry), so the numbers keep counting cycles, not builds.
+        for old in data["cycles"]:
+            if (old["head"], old["cycle_base"], old["task_base"]) == (head, cycle_base, task_base):
+                old.update(status="running", started_at=lib.now(), rebuilt=old.get("rebuilt", 0) + 1, error="")
+                return old
         n = len(data["cycles"]) + 1
         entry = {
             "id": f"{n:03d}-{head[:10]}",
@@ -312,7 +318,7 @@ def cmd_build(args: list[str]) -> int:
     started = time.time()
     keep: dict[str, str] = {}
     print(
-        f"atlas: building view {entry['id']} of task '{lib.task_name()}' "
+        f"atlas: {'rebuilding' if entry.get('rebuilt') else 'building'} view {entry['id']} of task '{lib.task_name()}' "
         f"({cycle_base[:10]}..{head[:10]}, task from {task_base[:10]})"
     )
     try:

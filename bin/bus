@@ -460,7 +460,9 @@ def cmd_handoff(args: list[str]) -> int:
     if override:
         deliver("maintainer", "override", f"reviewer passed {head_sha[:10]} over the panel: {override}")
     print(f"turn passed to {to}")
-    if closed_cycle:
+    # A cycle that closes without new commits (e.g. the maintainer hands the turn
+    # back and the reviewer passes again) has nothing new to draw.
+    if closed_cycle and (closed_cycle[0] or base) != head_sha:
         spawn_atlas(closed_cycle[0] or base, head_sha, closed_cycle[1])
     return 0
 

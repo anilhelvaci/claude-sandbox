@@ -138,7 +138,7 @@ function renderList() {
       if (s.breaking) badges += `<span class="badge break">${s.breaking} breaking</span> `;
       badges += `<span class="badge">api ${s.api_changes ?? 0}</span> <span class="badge">${s.modules_touched ?? 0} mod</span>`;
     }
-    li.innerHTML = `<div class="row1"><b>#${c.n}</b><span class="when">${ago(c.finished_at || c.started_at)}</span></div>
+    li.innerHTML = `<div class="row1"><b>#${c.n}${c.rebuilt ? ' <span class="badge" title="rebuilt for the same head and bases">rebuilt</span>' : ""}</b><span class="when">${ago(c.finished_at || c.started_at)}</span></div>
       <div class="mono when">${esc(c.cycle_base.slice(0, 8))}..${esc(c.head.slice(0, 8))}</div><div>${badges}</div>`;
     li.onclick = () => { $("#follow").checked = false; state.sel = c.id; writeHash(); renderList(); show(); };
     ul.appendChild(li);
