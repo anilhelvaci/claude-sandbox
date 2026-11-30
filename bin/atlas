@@ -275,6 +275,13 @@ def cmd_build(args: list[str]) -> int:
         lib.log_event(f"atlas: skipped, no extractor for stack '{stack}'")
         return 0
     top = lib.git("rev-parse", "--show-toplevel")
+    if not lib.state_get("turn"):
+        print(
+            f"atlas: warning: task '{lib.task_name()}' has no bus state (not started with 'bus init'): no cycle\n"
+            "       or task base to compare against. Run it in a task's worktree ('sbx shell <name> <task>'),\n"
+            "       or pass --cycle-base/--task-base.",
+            file=sys.stderr,
+        )
     head = resolve(opts["--head"] or "HEAD")
     cycle_base = resolve(opts["--cycle-base"] or lib.state_get("cycle_base") or lib.state_get("turn_base") or head)
     task_base = resolve(opts["--task-base"]) if opts["--task-base"] else task_base_default(cycle_base)
@@ -303,7 +310,10 @@ def cmd_build(args: list[str]) -> int:
     out.mkdir(exist_ok=True)
     started = time.time()
     keep: dict[str, str] = {}
-    print(f"atlas: building view {entry['id']} ({cycle_base[:10]}..{head[:10]}, task from {task_base[:10]})")
+    print(
+        f"atlas: building view {entry['id']} of task '{lib.task_name()}' "
+        f"({cycle_base[:10]}..{head[:10]}, task from {task_base[:10]})"
+    )
     try:
         ex = Extractor(stack)
         cache = views_dir() / "cache"

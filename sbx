@@ -660,8 +660,15 @@ def cmd_attach(args: list[str]) -> int:
 
 def cmd_shell(args: list[str]) -> int:
     name = need_name(args)
+    task = args[1] if len(args) > 1 else ""
+    where, env = repo_dir(name), []
+    if task:
+        where = repo_dir(name) / ".worktrees" / task
+        if not where.is_dir():
+            die(f"no task '{task}' (no {where})")
+        env = ["-e", f"SBX_TASK={task}"]
     ensure_running(name)
-    exec_interactive("docker", "exec", "-it", "-w", str(repo_dir(name)), cname(name), "bash")
+    exec_interactive("docker", "exec", "-it", "-w", str(where), *env, cname(name), "bash")
     return 0
 
 
@@ -950,12 +957,13 @@ COMMANDS = [
     ),
     Command(
         "shell",
-        "<name>",
+        "<name> [task]",
         "bash in the container as the agents' user",
         """
-        A shell in the main checkout, as 'ubuntu' (the agents' user). Use it to run
-        the clone's code (npm install, forge test, dev servers) sandboxed instead of
-        on your Mac.
+        A shell in the main checkout, or with [task] in that task's worktree (with
+        SBX_TASK set, so bus, gate and atlas act on that task), as 'ubuntu' (the
+        agents' user). Use it to run the clone's code (npm install, forge test, dev
+        servers) sandboxed instead of on your Mac.
         """,
         cmd_shell,
     ),
