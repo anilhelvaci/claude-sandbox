@@ -38,6 +38,19 @@ CONSOLE = "0x000000000000000000636f6e736f6c652e6c6f67"
 CREATE2_DEPLOYER = "0x4e59b44847b379578588920ca78fbf26c0b4956c"
 MAX_DEPTH = 6
 MAX_CALLS = 80
+# vm.prank / vm.startPrank and their overloads (tx.origin, delegatecall variants):
+# the first argument is the sender. Selectors computed lazily (keccak needs pycryptodome).
+PRANK_SIGS = {
+    "once": ["prank(address)", "prank(address,address)", "prank(address,bool)", "prank(address,address,bool)"],
+    "start": [
+        "startPrank(address)",
+        "startPrank(address,address)",
+        "startPrank(address,bool)",
+        "startPrank(address,address,bool)",
+    ],
+    "stop": ["stopPrank()"],
+}
+PRANK_OPS: dict[str, str] = {}
 
 
 def keccak_hex(text: str) -> str:
@@ -303,6 +316,9 @@ def run_traces(root: str, model: dict, wanted: dict[str, list[str]]) -> list[dic
         ]
     CTX["codes"] = load_codes(root)
     CTX["deployable"] = deployable(model)
+    for op, sigs in PRANK_SIGS.items():
+        for sig in sigs:
+            PRANK_OPS[keccak_hex(sig)[:10]] = op
     for path, tests in sorted(wanted.items()):
         by_contract: dict[str, list[str]] = {}
         for t in sorted(set(tests)):
@@ -379,6 +395,7 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
         return []
     root_addr = arena[0]["trace"]["address"].lower()
     names: dict[str, str] = created_names(traces, CTX["codes"])
+    contracts = set(names)  # addresses with deployed code in this test
     names[root_addr] = test_contract
     names.update(labels)
     concrete = CTX["deployable"]
@@ -417,7 +434,8 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
 
     calls: list[dict] = []
 
-    def walk(idx: int, depth: int) -> None:
+    def walk(idx: int, depth: int, sender: str = "") -> None:
+        """<sender>: the pranked address this call is made as ('' = the real caller)."""
         node = arena[idx]
         t = node["trace"]
         addr = t["address"].lower()
@@ -449,7 +467,11 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
             calls.append(
                 {
                     "depth": depth,
-                    "from": who(t["caller"]),
+                    # A prank as a contract is still a distinct actor, not that contract's lifeline.
+                    "from": (f"{who(sender)} (pranked)" if sender in contracts else who(sender))
+                    if sender
+                    else who(t["caller"]),
+                    "actor": bool(sender),  # a pranked sender: drawn as an actor
                     "to": callee,
                     "fn": fn,
                     "kind": kind,
@@ -458,8 +480,25 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
                     "error": error,
                 }
             )
+        # Replay this frame's prank cheatcodes in order: they set the sender of the
+        # calls this frame makes next (prank: the next one; startPrank: until stopPrank).
+        once, persistent = "", ""
         for child in children:
-            walk(child, depth + 1)
+            ct = arena[child]["trace"]
+            if ct["address"].lower() == CHEATCODES:
+                cdata = (ct.get("data") or "").lower()
+                op = PRANK_OPS.get(cdata[:10])
+                if op == "stop":
+                    once = persistent = ""
+                elif op and len(cdata) >= 10 + 64:
+                    who_ = "0x" + cdata[10 + 24 : 10 + 64]
+                    if op == "once":
+                        once = who_
+                    else:
+                        persistent = who_
+                continue
+            walk(child, depth + 1, once or persistent)
+            once = ""
 
     walk(0, 0)
     return calls
