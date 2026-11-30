@@ -415,7 +415,11 @@ def sequence(trace: dict) -> str:
         stack.append(c)
     while stack:
         close(stack.pop())
-    head = ["sequenceDiagram"] + [f"  participant {i} as {esc(n)}" for n, i in ids.items()]
+    # Pranked senders (vm.prank / startPrank) are people, not contracts: draw them as actors.
+    actors = {c["from"] for c in calls if c.get("actor")}
+    head = ["sequenceDiagram"] + [
+        f"  {'actor' if n in actors else 'participant'} {i} as {esc(n)}" for n, i in ids.items()
+    ]
     return "\n".join(head + body)
 
 
