@@ -224,44 +224,85 @@ def decode_tables(model: dict) -> tuple[dict, dict, dict]:
     return sels, topics, errors
 
 
+BATCH = int(os.environ.get("ATLAS_TRACE_BATCH") or "4")
+
+
 def run_traces(root: str, model: dict, wanted: dict[str, list[str]]) -> list[dict]:
-    """wanted: {path: ["<Contract>.<test>"]}. Inherited copies of a test in other
-    contracts of the file also run (forge matches by name) but are dropped here."""
+    """wanted: {path: ["<Contract>.<test>"]}.
+
+    'forge test --json -vvvv' keeps every trace in memory, deployment bytecode
+    included; a file of deep end-to-end tests in one run gets forge OOM-killed.
+    So each run is one contract (--match-contract: inherited copies elsewhere
+    don't run) and at most BATCH tests. A run that fails, or a test it doesn't
+    report, becomes an 'error' entry: never a silently missing diagram."""
     sels, topics, errors = decode_tables(model)
     out: list[dict] = []
+    # One full compilation, and no sparse (per --match-path) ones after it: each
+    # partial build adds a build-info file, and tools reading them (OpenZeppelin
+    # Foundry Upgrades validates via FFI in setUp) reject partial or duplicate ones.
+    os.environ["FOUNDRY_SPARSE_MODE"] = "false"
+    built = subprocess.run(["forge", "build"], cwd=root, text=True, capture_output=True)
+    if built.returncode != 0:
+        why = f"forge build failed in the snapshot:\n{(built.stderr or built.stdout)[-1500:]}"
+        return [
+            {"test": f"{p}:{t}", "status": "error", "error": why, "calls": []} for p, ts in wanted.items() for t in ts
+        ]
     for path, tests in sorted(wanted.items()):
-        if not tests:
-            continue
-        keep = set(tests)
-        names = sorted({t.split(".", 1)[1] for t in tests})
-        pattern = "^(" + "|".join(re.escape(t) for t in names) + r")\("
-        proc = subprocess.run(
-            ["forge", "test", "--json", "-vvvv", "--match-path", path, "--match-test", pattern],
-            cwd=root,
-            text=True,
-            capture_output=True,
-        )
-        try:
-            data = json.loads(proc.stdout or "{}")
-        except json.JSONDecodeError:
-            out.append({"test": path, "status": "error", "error": (proc.stderr or proc.stdout)[-2000:], "calls": []})
-            continue
-        for suite, result in sorted(data.items()):
-            contract = suite.split(":")[-1]
-            for tname, r in sorted(result.get("test_results", {}).items()):
-                if f"{contract}.{tname.split('(')[0]}" not in keep:
-                    continue
-                labels = {a.lower(): n for a, n in (r.get("labeled_addresses") or {}).items()}
-                calls = decode_execution(r.get("traces") or [], labels, sels, topics, errors, contract)
-                out.append(
-                    {
-                        "test": f"{path}:{contract}.{tname.split('(')[0]}",
-                        "status": r.get("status", "?"),
-                        "reason": r.get("reason"),
-                        "calls": calls,
-                    }
-                )
+        by_contract: dict[str, list[str]] = {}
+        for t in sorted(set(tests)):
+            contract, name = t.split(".", 1)
+            by_contract.setdefault(contract, []).append(name)
+        for contract, names in sorted(by_contract.items()):
+            for i in range(0, len(names), BATCH):
+                batch = names[i : i + BATCH]
+                out += trace_batch(root, path, contract, batch, sels, topics, errors)
     return out
+
+
+def trace_batch(root, path, contract, names, sels, topics, errors) -> list[dict]:
+    pattern = "^(" + "|".join(re.escape(n) for n in names) + r")\("
+    proc = subprocess.run(
+        [
+            "forge", "test", "--json", "-vvvv", "--match-path", path,
+            "--match-contract", f"^{re.escape(contract)}$", "--match-test", pattern,
+        ],
+        cwd=root,
+        text=True,
+        capture_output=True,
+    )  # fmt: skip
+    key = {n: f"{path}:{contract}.{n}" for n in names}
+
+    def failed(why: str) -> list[dict]:
+        return [{"test": key[n], "status": "error", "error": why, "calls": []} for n in names]
+
+    if proc.returncode < 0:
+        sig = -proc.returncode
+        hint = " (killed: likely out of memory; lower ATLAS_TRACE_BATCH or 'atlas_trace_batch')" if sig == 9 else ""
+        return failed(f"forge was killed by signal {sig}{hint}\n{proc.stderr[-1500:]}")
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return failed(f"forge exited {proc.returncode} without JSON results:\n{(proc.stderr or proc.stdout)[-1500:]}")
+    found: dict[str, dict] = {}
+    for suite, result in data.items():
+        if suite.split(":")[-1] != contract:
+            continue
+        for tname, r in result.get("test_results", {}).items():
+            name = tname.split("(")[0]
+            if name not in key:
+                continue
+            labels = {a.lower(): n for a, n in (r.get("labeled_addresses") or {}).items()}
+            found[name] = {
+                "test": key[name],
+                "status": r.get("status", "?"),
+                "reason": r.get("reason"),
+                "calls": decode_execution(r.get("traces") or [], labels, sels, topics, errors, contract),
+            }
+    missing = [n for n in names if n not in found]
+    return [found[n] for n in names if n in found] + [
+        {"test": key[n], "status": "error", "error": "forge ran but didn't report this test", "calls": []}
+        for n in missing
+    ]
 
 
 def decode_execution(traces, labels, sels, topics, errors, test_contract) -> list[dict]:
