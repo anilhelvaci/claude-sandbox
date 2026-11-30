@@ -224,7 +224,61 @@ def decode_tables(model: dict) -> tuple[dict, dict, dict]:
     return sels, topics, errors
 
 
+def deployable(model: dict) -> set[str]:
+    """Contracts that can exist at an address: not interfaces, libraries or abstract ones."""
+    return {n for n, m in model["modules"].items() if m.get("kind") == "contract" and not m.get("abstract")}
+
+
+def foundry_out(root: str) -> str:
+    """The artifacts dir: foundry.toml's default-profile 'out' (default 'out')."""
+    try:
+        text = open(os.path.join(root, "foundry.toml")).read()
+    except OSError:
+        return os.path.join(root, "out")
+    profile = text.split("[profile.default]", 1)[-1].split("\n[", 1)[0]
+    m = re.search(r"""^\s*out\s*=\s*["']([^"']+)["']""", profile, re.M)
+    return os.path.join(root, m.group(1) if m else "out")
+
+
+def load_codes(root: str) -> list[tuple[str, str]]:
+    """(creation bytecode, contract name) for every compiled artifact, longest code first.
+    Init code in a trace's CREATE is this bytecode plus ABI-encoded constructor args."""
+    by_code: dict[str, set[str]] = {}
+    for dirpath, _, files in os.walk(foundry_out(root)):
+        if os.path.basename(dirpath) == "build-info":
+            continue
+        for f in files:
+            if not f.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(dirpath, f)) as fh:
+                    obj = ((json.load(fh).get("bytecode") or {}).get("object") or "").lower()
+            except (OSError, ValueError, AttributeError):
+                continue
+            if len(obj) > 2 and "__$" not in obj:  # skip empty and unlinked (library placeholder) code
+                by_code.setdefault(obj if obj.startswith("0x") else "0x" + obj, set()).add(f.split(".")[0])
+    return sorted(((c, sorted(n)[0]) for c, n in by_code.items()), key=lambda x: (-len(x[0]), x[1]))
+
+
+def created_names(traces, codes: list[tuple[str, str]]) -> dict[str, str]:
+    """address -> contract name, for every successful CREATE in any phase whose init code
+    starts with a compiled artifact's bytecode (exact match: same build)."""
+    names: dict[str, str] = {}
+    for _, body in traces:
+        for node in body.get("arena") or []:
+            t = node["trace"]
+            if not t.get("kind", "").startswith("CREATE") or not t.get("success", True):
+                continue
+            data = (t.get("data") or "").lower()
+            for code, name in codes:
+                if data.startswith(code):
+                    names[t["address"].lower()] = name
+                    break
+    return names
+
+
 BATCH = int(os.environ.get("ATLAS_TRACE_BATCH") or "4")
+CTX: dict = {"codes": [], "deployable": set()}  # set once per run_traces
 
 
 def run_traces(root: str, model: dict, wanted: dict[str, list[str]]) -> list[dict]:
@@ -247,6 +301,8 @@ def run_traces(root: str, model: dict, wanted: dict[str, list[str]]) -> list[dic
         return [
             {"test": f"{p}:{t}", "status": "error", "error": why, "calls": []} for p, ts in wanted.items() for t in ts
         ]
+    CTX["codes"] = load_codes(root)
+    CTX["deployable"] = deployable(model)
     for path, tests in sorted(wanted.items()):
         by_contract: dict[str, list[str]] = {}
         for t in sorted(set(tests)):
@@ -306,6 +362,15 @@ def trace_batch(root, path, contract, names, sels, topics, errors) -> list[dict]
 
 
 def decode_execution(traces, labels, sels, topics, errors, test_contract) -> list[dict]:
+    """The Execution phase's call tree as a flat, depth-tagged list.
+
+    Names, most trusted first: vm.label; the contract whose compiled bytecode
+    deployed the address (CREATE in any phase); the test contract itself; the only
+    deployable contract with the called selector; else a short address.
+
+    Proxies: a DELEGATECALL from the called address with the same selector as the
+    call is the proxy forwarding to its implementation. It's folded into the call,
+    and the proxy is drawn as '<Implementation> (via proxy)'."""
     arena = None
     for phase, body in traces:
         if phase == "Execution":
@@ -313,17 +378,42 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
     if not arena:
         return []
     root_addr = arena[0]["trace"]["address"].lower()
-    names: dict[str, str] = {root_addr: test_contract}
+    names: dict[str, str] = created_names(traces, CTX["codes"])
+    names[root_addr] = test_contract
     names.update(labels)
+    concrete = CTX["deployable"]
 
     def who(addr: str, selector: str = "") -> str:
         addr = addr.lower()
         if addr in names:
             return names[addr]
-        owners = {m for m, _ in sels.get(selector, [])}
-        if len(owners) == 1:  # the only contract with this function: a deterministic guess
+        owners = {m.split("@")[0] for m, _ in sels.get(selector, []) if m in concrete}
+        if len(owners) == 1:  # the only deployable contract with this function: a deterministic guess
             return next(iter(owners))
         return addr[:8] + "…" + addr[-4:]
+
+    def forwarded(node: dict):
+        """The child DELEGATECALL that forwards this call unchanged (a proxy), or None."""
+        t = node["trace"]
+        addr, sel = t["address"].lower(), (t.get("data") or "")[:10]
+        for c in node.get("children") or []:
+            ct = arena[c]["trace"]
+            if (
+                ct.get("kind") == "DELEGATECALL"
+                and ct["caller"].lower() == addr
+                and ct["address"].lower() != addr
+                and (ct.get("data") or "")[:10] == sel
+            ):
+                return arena[c]
+        return None
+
+    def events_of(node: dict) -> list[str]:
+        out = []
+        for log in node.get("logs") or []:
+            topics0 = (log.get("raw_log") or {}).get("topics") or []
+            if topics0:
+                out.append(topics.get(topics0[0], topics0[0][:10]))
+        return out
 
     calls: list[dict] = []
 
@@ -336,6 +426,15 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
         kind = t.get("kind", "CALL")
         data = t.get("data") or "0x"
         selector = data[:10] if len(data) >= 10 else ""
+        children = list(node.get("children") or [])
+        events = events_of(node)
+        fwd = None if kind.startswith("CREATE") else forwarded(node)
+        if fwd is not None:
+            impl = fwd["trace"]["address"].lower()
+            if addr not in labels:
+                names[addr] = f"{who(impl, selector)} (via proxy)"
+            children = [c for c in children if arena[c] is not fwd] + list(fwd.get("children") or [])
+            events += events_of(fwd)
         callee = who(addr, selector)
         if kind.startswith("CREATE"):
             fn = "new"
@@ -346,11 +445,6 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
         if not t.get("success", True):
             output = t.get("output") or "0x"
             error = errors.get(output[:10], output[:10] or "revert")
-        events = []
-        for log in node.get("logs") or []:
-            topics0 = (log.get("raw_log") or {}).get("topics") or []
-            if topics0:
-                events.append(topics.get(topics0[0], topics0[0][:10]))
         if depth > 0:
             calls.append(
                 {
@@ -364,7 +458,7 @@ def decode_execution(traces, labels, sels, topics, errors, test_contract) -> lis
                     "error": error,
                 }
             )
-        for child in node.get("children") or []:
+        for child in children:
             walk(child, depth + 1)
 
     walk(0, 0)
