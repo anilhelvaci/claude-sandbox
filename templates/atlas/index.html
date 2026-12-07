@@ -62,8 +62,29 @@
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; font-size: 12px; }
   td.chg-added { color: var(--added); } td.chg-removed { color: var(--removed); } td.chg-changed { color: var(--changed); }
-  .diagram { overflow-x: auto; padding: 8px 0; }
-  .diagram svg { max-width: none; height: auto; }
+  /* Diagram viewer: fit to the pane by default, zoom (ctrl/⌘ + wheel, pinch, buttons), drag to pan. */
+  .dg-levels { margin: 8px 0 0; }
+  .dg { margin: 8px 0; }
+  .dg-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
+  .seg.small button { padding: 2px 9px; font-size: 12px; line-height: 18px; }
+  .tool { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px; padding: 2px 9px;
+          font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
+  .tool:hover { border-color: var(--accent); }
+  .dg-zoom { color: var(--muted); font-size: 12px; min-width: 3.2em; text-align: center; font-variant-numeric: tabular-nums; }
+  .dg-hint { color: var(--muted); font-size: 11.5px; margin-left: auto; }
+  .dg-view { position: relative; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+             cursor: grab; user-select: none; -webkit-user-select: none; min-height: 40px; }
+  .dg-view.drag { cursor: grabbing; }
+  .dg-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  .dg-stage svg { display: block; max-width: none; }
+  /* Sequence diagrams: the participant row follows you down a tall diagram. */
+  .dg-head { position: sticky; top: 0; height: 0; z-index: 3; }
+  .dg-head-in { position: absolute; left: 1px; right: 1px; top: 1px; overflow: hidden; background: var(--panel);
+                border-bottom: 1px solid var(--line); box-shadow: 0 2px 6px rgb(0 0 0 / 0.15); pointer-events: none; }
+  .dg.full { position: fixed; inset: 0; z-index: 50; margin: 0; padding: 10px; background: var(--bg);
+             display: flex; flex-direction: column; }
+  .dg.full .dg-view { flex: 1; height: auto !important; }
+  body.noscroll { overflow: hidden; }
   details.src summary { color: var(--muted); cursor: pointer; font-size: 12px; }
   details.src pre { background: var(--chip); padding: 10px; border-radius: 8px; overflow: auto; max-height: 320px; }
   details.seq { border-top: 1px solid var(--line); padding: 8px 0; }
@@ -75,6 +96,7 @@
     .app { grid-template-columns: 1fr; }
     aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
     main { padding: 16px; }
+    .dg-hint { display: none; }
   }
 </style>
 </head>
@@ -92,7 +114,10 @@
 import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
 
 const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+// Diagrams render at natural size; the viewer below scales them. Big projects need the
+// higher text and edge limits (Mermaid's defaults are 50k chars and 500 edges).
 mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default", securityLevel: "strict",
+                     maxTextSize: 500000, maxEdges: 5000,
                      flowchart: { useMaxWidth: false }, sequence: { useMaxWidth: false } });
 
 const state = { manifest: null, sel: null, diff: "cycle", tab: "arch", shown: "" };
@@ -145,22 +170,250 @@ function renderList() {
   });
 }
 
-let seq = 0;
-async function diagram(el, src) {
-  if (!src) { el.innerHTML = '<p class="empty">Nothing to draw.</p>'; return; }
-  const box = document.createElement("div");
-  box.className = "diagram";
-  el.appendChild(box);
-  try {
-    const { svg } = await mermaid.render("m" + (++seq), src);
-    box.innerHTML = svg;
-  } catch (e) {
-    box.innerHTML = `<div class="err-box">Mermaid could not draw this: ${esc(e.message || e)}</div>`;
+// ---- diagram viewer ---------------------------------------------------------------
+// Each diagram sits in a fixed box: fit to the pane width by default, "100%" for natural
+// size, ctrl/⌘ + wheel or pinch to zoom at the pointer, drag to pan, double-click to zoom
+// in (shift: out). Fullscreen fits the whole diagram to the window; Esc closes it.
+const viewers = new Set();
+let fullViewer = null;
+addEventListener("scroll", () => requestAnimationFrame(() =>
+  viewers.forEach((v) => (v.el.isConnected ? v.head() : viewers.delete(v)))), { passive: true });
+addEventListener("keydown", (e) => {
+  if (!fullViewer) return;
+  if (e.key === "Escape") fullViewer.setFull(false);
+  else if (e.key === "+" || e.key === "=") fullViewer.zoomBy(1.25);
+  else if (e.key === "-") fullViewer.zoomBy(0.8);
+  else if (e.key === "0") fullViewer.fit();
+});
+
+function makeViewer(svgHtml, name) {
+  const el = document.createElement("div");
+  el.className = "dg";
+  el.innerHTML = `<div class="dg-bar">
+      <div class="seg small"><button data-m="fit" title="Scale to the pane">Fit</button><button data-m="one" title="Natural size">100%</button></div>
+      <button class="tool" data-a="out" title="Zoom out" aria-label="Zoom out">−</button><span class="dg-zoom"></span>
+      <button class="tool" data-a="in" title="Zoom in" aria-label="Zoom in">+</button>
+      <button class="tool" data-a="reset" title="Back to fit">Reset</button>
+      <button class="tool" data-a="full" title="Fullscreen (Esc closes)">Fullscreen</button>
+      <button class="tool" data-a="svg" title="Download as SVG">SVG ↓</button>
+      <span class="dg-hint">ctrl/⌘ + wheel or pinch to zoom · drag to pan · double-click to zoom in</span></div>
+    <div class="dg-head" hidden><div class="dg-head-in"><div class="dg-stage"></div></div></div>
+    <div class="dg-view"><div class="dg-stage">${svgHtml}</div></div>`;
+  const view = el.querySelector(".dg-view"), stage = view.querySelector(".dg-stage");
+  const headEl = el.querySelector(".dg-head"), headIn = el.querySelector(".dg-head-in");
+  const headStage = headIn.querySelector(".dg-stage");
+  const svg = stage.querySelector("svg");
+  let w = 0, h = 0, headH = 0, s = 1, tx = 0, ty = 0, mode = "fit", full = false, lastW = -1, lastH = -1;
+
+  const api = { el };
+  function init() {
+    const vb = svg.viewBox.baseVal;
+    const box = svg.getBoundingClientRect();
+    w = (vb && vb.width) || box.width || 1;
+    h = (vb && vb.height) || box.height || 1;
+    svg.setAttribute("width", w);
+    svg.setAttribute("height", h);
+    svg.style.maxWidth = "none";
+    // Sequence diagrams: the top participant row becomes a sticky header.
+    const tops = [...svg.querySelectorAll(".actor-top")];
+    if (tops.length) {
+      const y0 = (vb && vb.height) ? vb.y : 0;
+      headH = Math.max(...tops.map((t) => { const b = t.getBBox(); return b.y + b.height; })) - y0 + 6;
+      headStage.appendChild(svg.cloneNode(true));
+    }
+    new ResizeObserver(() => {
+      const W = view.clientWidth, H = view.clientHeight;
+      if (W === lastW && (!full || H === lastH)) return;
+      lastW = W; lastH = H;
+      if (mode === "fit") fit(); else if (mode === "one") one(); else apply();
+    }).observe(view);
+    viewers.add(api);
+    fit();
   }
-  const d = document.createElement("details");
-  d.className = "src";
-  d.innerHTML = `<summary>mermaid source</summary><pre class="mono">${esc(src)}</pre>`;
-  el.appendChild(d);
+  function apply() {
+    const W = view.clientWidth, H = view.clientHeight, cw = w * s, ch = h * s;
+    // Keep the drawing in the box: a small one can't leave it, a big one can't leave a gap.
+    tx = cw <= W ? Math.min(Math.max(tx, 0), W - cw) : Math.min(Math.max(tx, W - cw), 0);
+    ty = ch <= H ? Math.min(Math.max(ty, 0), H - ch) : Math.min(Math.max(ty, H - ch), 0);
+    stage.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+    el.querySelector(".dg-zoom").textContent = Math.round(s * 100) + "%";
+    el.querySelectorAll("[data-m]").forEach((b) => b.classList.toggle("on", b.dataset.m === mode));
+    // On touch screens, vertical swipes keep scrolling the page unless the diagram is fullscreen.
+    view.style.touchAction = full ? "none" : "pan-y";
+    api.head();
+  }
+  function fit() {
+    mode = "fit";
+    if (full) {
+      const W = view.clientWidth, H = view.clientHeight;
+      s = Math.min(W / w, H / h, 2);
+      tx = (W - w * s) / 2; ty = (H - h * s) / 2;
+    } else {
+      s = Math.min(1, view.clientWidth / w);
+      view.style.height = Math.ceil(h * s) + 2 + "px";
+      tx = 0; ty = 0;
+    }
+    apply();
+  }
+  function one() {
+    mode = "one"; s = 1; tx = 0; ty = 0;
+    if (!full) view.style.height = Math.ceil(h) + 2 + "px";
+    apply();
+  }
+  function zoomAt(px, py, f) {
+    const ns = Math.min(Math.max(s * f, 0.02), 8);
+    tx = px - (px - tx) * ns / s; ty = py - (py - ty) * ns / s; s = ns;
+    mode = "free";
+    apply();
+  }
+  function pan(dx, dy) {
+    const ox = tx, oy = ty;
+    tx += dx; ty += dy;
+    apply();
+    if (mode !== "free" && (tx !== ox || ty !== oy)) { mode = "free"; apply(); }
+  }
+  api.zoomBy = (f) => zoomAt(view.clientWidth / 2, view.clientHeight / 2, f);
+  api.fit = fit;
+  api.head = () => {
+    if (!headH) return;
+    const r = view.getBoundingClientRect(), top = full ? r.top : Math.max(r.top, 0), hh = headH * s;
+    const show = r.top + ty + hh < top + hh / 2 && r.bottom > top + hh * 2;
+    headEl.hidden = !show;
+    if (show) {
+      headIn.style.height = hh + "px";
+      headStage.style.transform = `translate(${tx}px, 0) scale(${s})`;
+    }
+  };
+  api.setFull = (on) => {
+    if (on && fullViewer && fullViewer !== api) fullViewer.setFull(false);
+    full = on;
+    fullViewer = on ? api : null;
+    el.classList.toggle("full", on);
+    document.body.classList.toggle("noscroll", on);
+    el.querySelector('[data-a="full"]').textContent = on ? "Close (Esc)" : "Fullscreen";
+    lastW = lastH = -1;
+    if (mode === "fit") fit(); else if (mode === "one") one(); else apply();
+  };
+  function download() {
+    const copy = svg.cloneNode(true);
+    copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    copy.style.backgroundColor = getComputedStyle(view).backgroundColor;
+    const blob = new Blob([new XMLSerializer().serializeToString(copy)], { type: "image/svg+xml" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (name || "diagram").replace(/[^A-Za-z0-9._-]+/g, "_") + ".svg";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  el.querySelector(".dg-bar").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.m === "fit" || b.dataset.a === "reset") fit();
+    else if (b.dataset.m === "one") one();
+    else if (b.dataset.a === "in") api.zoomBy(1.25);
+    else if (b.dataset.a === "out") api.zoomBy(0.8);
+    else if (b.dataset.a === "full") api.setFull(!full);
+    else if (b.dataset.a === "svg") download();
+  });
+  view.addEventListener("wheel", (e) => {
+    const r = view.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) {   // trackpad pinch arrives as ctrl + wheel
+      e.preventDefault();
+      const d = Math.min(Math.max(e.deltaY * (e.deltaMode === 1 ? 16 : 1), -50), 50);
+      zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-d * 0.01));
+    } else if (full) {
+      e.preventDefault();
+      pan(-e.deltaX, -e.deltaY);
+    } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && w * s > view.clientWidth) {
+      e.preventDefault();             // sideways swipe pans a wide diagram; vertical scrolls the page
+      pan(-e.deltaX, 0);
+    }
+  }, { passive: false });
+  const pts = new Map();
+  view.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    view.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    view.classList.add("drag");
+  });
+  view.addEventListener("pointermove", (e) => {
+    const prev = pts.get(e.pointerId);
+    if (!prev) return;
+    const cur = { x: e.clientX, y: e.clientY };
+    if (pts.size === 1) {
+      pts.set(e.pointerId, cur);
+      pan(cur.x - prev.x, cur.y - prev.y);
+    } else if (pts.size === 2) {     // pinch: zoom about the midpoint, follow its movement
+      const [a, b] = [...pts.values()];
+      const other = a === prev ? b : a;
+      const d0 = Math.hypot(prev.x - other.x, prev.y - other.y), d1 = Math.hypot(cur.x - other.x, cur.y - other.y);
+      pts.set(e.pointerId, cur);
+      const r = view.getBoundingClientRect();
+      if (d0 > 0) zoomAt((cur.x + other.x) / 2 - r.left, (cur.y + other.y) / 2 - r.top, d1 / d0);
+    }
+  });
+  const up = (e) => { pts.delete(e.pointerId); if (!pts.size) view.classList.remove("drag"); };
+  view.addEventListener("pointerup", up);
+  view.addEventListener("pointercancel", up);
+  view.addEventListener("dblclick", (e) => {
+    const r = view.getBoundingClientRect();
+    zoomAt(e.clientX - r.left, e.clientY - r.top, e.shiftKey ? 0.5 : 2);
+  });
+  api.init = init;
+  return api;
+}
+
+let seq = 0;
+// mermaid.render leaves its error drawing (a "Syntax error" bomb) at the end of <body>
+// when it throws; remove it so a failed or retried render leaves no trace on the page.
+async function render(code) {
+  const id = "m" + (++seq);
+  try {
+    return (await mermaid.render(id, code)).svg;
+  } catch (e) {
+    document.querySelectorAll(`#${id}, #d${id}`).forEach((n) => n.remove());
+    throw e;
+  }
+}
+// levels: {contract, directory, default} from newer views; the page can switch between them.
+async function diagram(el, src, { name = "diagram", levels = null } = {}) {
+  const lv = levels && levels.contract && levels.directory && levels.contract !== levels.directory ? levels : null;
+  let level = lv ? lv.default : null;
+  const wrap = document.createElement("div");
+  el.appendChild(wrap);
+  const paint = async () => {
+    const code = lv ? lv[level] : src;
+    wrap.innerHTML = lv ? `<div class="dg-levels"><div class="seg small">
+        <button data-l="contract" class="${level === "contract" ? "on" : ""}">contracts</button>
+        <button data-l="directory" class="${level === "directory" ? "on" : ""}">directories</button></div></div>` : "";
+    wrap.querySelectorAll("[data-l]").forEach((b) => b.onclick = () => { if (b.dataset.l !== level) { level = b.dataset.l; paint(); } });
+    if (!code) { wrap.insertAdjacentHTML("beforeend", '<p class="empty">Nothing to draw.</p>'); return; }
+    try {
+      let svg;
+      try {
+        svg = await render(code);
+      } catch (e) {
+        // Mermaid's layout (dagre) crashes on big graphs drawn in directory boxes; the
+        // same graph without the boxes usually draws, so show that rather than nothing.
+        const flat = code.split("\n").filter((l) => !/^\s*(subgraph\b|end\s*$)/.test(l)).join("\n");
+        if (flat === code) throw e;
+        svg = await render(flat);
+        wrap.insertAdjacentHTML("beforeend", `<p class="meta">Drawn without directory boxes: Mermaid could not lay them
+          out at this size (${esc(e.message || e)}).</p>`);
+      }
+      const v = makeViewer(svg, name + (lv ? "-" + level : ""));
+      wrap.appendChild(v.el);
+      v.init();
+    } catch (e) {
+      wrap.insertAdjacentHTML("beforeend", `<div class="err-box">Mermaid could not draw this: ${esc(e.message || e)}</div>`);
+    }
+    const d = document.createElement("details");
+    d.className = "src";
+    d.innerHTML = `<summary>mermaid source</summary><pre class="mono">${esc(code)}</pre>`;
+    wrap.appendChild(d);
+  };
+  await paint();
 }
 
 function apiTable(rows) {
@@ -187,6 +440,7 @@ async function show() {
   const key = c.id + "|" + c.status + "|" + state.diff;
   if (key === state.shown) return;
   state.shown = key;
+  if (fullViewer) fullViewer.setFull(false);   // the page is redrawn under it
   const main = $("#main");
   const head = `<header class="top"><div><h2>Cycle #${c.n}</h2>
       <div class="meta mono">head ${esc(c.head.slice(0, 10))} · cycle base ${esc(c.cycle_base.slice(0, 10))} · task base ${esc(c.task_base.slice(0, 10))}</div></div>
@@ -227,9 +481,9 @@ async function show() {
     if (drawn[tab]) return;
     drawn[tab] = true;
     if (tab === "arch") {
-      await diagram($("#s-borders"), v.borders);
-      await diagram($("#s-graph"), d.graph);
-      await diagram($("#s-imp"), d.impacted);
+      await diagram($("#s-borders"), v.borders, { name: "borders", levels: v.borders_levels });
+      await diagram($("#s-graph"), d.graph, { name: "dependency-diff", levels: d.graph_levels });
+      await diagram($("#s-imp"), d.impacted, { name: "impacted" });
     } else {
       await drawSequences(seqs);
     }
@@ -276,8 +530,9 @@ async function drawSequences(seqs) {
     seqBox.appendChild(det);
     if (t.error) det.insertAdjacentHTML("beforeend", `<div class="err-box mono">${esc(t.error)}</div>`);
     if (t.reason) det.insertAdjacentHTML("beforeend", `<p class="meta mono">${esc(t.reason)}</p>`);
-    if (det.open) await diagram(det, t.mermaid);
-    else det.addEventListener("toggle", () => diagram(det, t.mermaid), { once: true });
+    const opts = { name: t.test };
+    if (det.open) await diagram(det, t.mermaid, opts);
+    else det.addEventListener("toggle", () => diagram(det, t.mermaid, opts), { once: true });
   }
 }
 
