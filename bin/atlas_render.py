@@ -26,7 +26,8 @@ EDGE_STYLE = {
     "same": "stroke:#94a3b8,stroke-width:1px",
 }
 EDGE_LABEL = {"inherits": "is", "uses": "uses", "calls": "calls", "creates": "new"}
-MAX_NODES = 60
+# Above this many nodes a graph opens at directory level (the page can switch back).
+MAX_NODES = 40
 
 
 # ---- small helpers ----------------------------------------------------------
@@ -243,19 +244,28 @@ def node_label(model_mods: dict, node: str) -> str:
     return f'{mid(node)}["{esc(tag + name)}"]'
 
 
-def dependency_diff(base: dict, head: dict, mods: dict[str, dict]) -> str:
-    """Touched src modules plus their direct neighbors; edges colored by change."""
+def diff_nodes(base: dict, head: dict, mods: dict[str, dict]):
+    """(touched, nodes, base edges, head edges) of the dependency diff, or None when nothing moved."""
     touched = {n for n, d in mods.items() if d["status"] != "same"}
     eb, eh = edge_set(base), edge_set(head)
-    edges = eb | eh
     if not touched and eb == eh:
-        return ""
+        return None
     for a, b, _ in eb ^ eh:
         touched.update(x for x in (a, b) if not is_ext(x))
     nodes = set(touched)
-    for a, b, _ in edges:
+    for a, b, _ in eb | eh:
         if a in touched or b in touched:
             nodes.update((a, b))
+    return touched, nodes, eb, eh
+
+
+def dependency_diff(base: dict, head: dict, mods: dict[str, dict]) -> str:
+    """Touched src modules plus their direct neighbors; edges colored by change."""
+    found = diff_nodes(base, head, mods)
+    if found is None:
+        return ""
+    _, nodes, eb, eh = found
+    edges = eb | eh
     all_mods = {**base.get("modules", {}), **head.get("modules", {})}
     lines = ["flowchart LR"]
     for n in sorted(nodes):
@@ -271,15 +281,63 @@ def dependency_diff(base: dict, head: dict, mods: dict[str, dict]) -> str:
     return "\n".join(lines + styles + ["  " + c for c in CLASSDEFS])
 
 
+def dependency_diff_by_dir(base: dict, head: dict, mods: dict[str, dict]) -> str:
+    """The dependency diff folded to one node per directory (or package); edges between
+    directories labeled with how many contract edges were added (+), removed (-) or kept."""
+    found = diff_nodes(base, head, mods)
+    if found is None:
+        return ""
+    touched, nodes, eb, eh = found
+    all_mods = {**base.get("modules", {}), **head.get("modules", {})}
+
+    def grp(n: str) -> str:
+        return ext_package(n, all_mods) if is_ext(n) else group_of(all_mods.get(n, {}).get("path", ""))
+
+    count: dict[tuple[str, str], dict[str, int]] = {}
+    for a, b, k in eb | eh:
+        if a not in nodes or b not in nodes or grp(a) == grp(b):
+            continue
+        change = "added" if (a, b, k) not in eb else "removed" if (a, b, k) not in eh else "same"
+        c = count.setdefault((grp(a), grp(b)), {"added": 0, "removed": 0, "same": 0})
+        c[change] += 1
+    hot = {grp(n) for n in touched}
+    ext = {grp(n) for n in nodes if is_ext(n)} - {grp(n) for n in nodes if not is_ext(n)}
+    lines = ["flowchart LR"]
+    for g in sorted({grp(n) for n in nodes}):
+        cls = "changed" if g in hot else "ext" if g in ext else "ctx"
+        lines.append(f'  {mid(g)}["{esc(g)}"]:::{cls}')
+    styles = []
+    for i, ((a, b), c) in enumerate(sorted(count.items())):
+        parts = [f"+{c['added']}" if c["added"] else "", f"-{c['removed']}" if c["removed"] else ""]
+        parts.append(str(c["same"]) if c["same"] else "")
+        lines.append(f"  {mid(a)} ==>|{esc(' '.join(t for t in parts if t))}| {mid(b)}")
+        change = "added" if c["added"] else "removed" if c["removed"] else "same"
+        styles.append(f"  linkStyle {i} {EDGE_STYLE[change]}")
+    return "\n".join(lines + styles + ["  " + c for c in CLASSDEFS])
+
+
+def levels(contract: str, directory: str, size: int) -> dict:
+    """Both drawings of a graph and which one the page opens with."""
+    return {"contract": contract, "directory": directory, "default": "directory" if size > MAX_NODES else "contract"}
+
+
+def borders_levels(head: dict, status: dict[str, str]) -> dict:
+    return levels(borders_by_module(head, status), borders_by_dir(head, set(status)), len(src_modules(head)))
+
+
 def borders(head: dict, status: dict[str, str]) -> str:
+    """The borders drawing the page opens with (contract level unless the project is big)."""
+    b = borders_levels(head, status)
+    return b[b["default"]]
+
+
+def borders_by_module(head: dict, status: dict[str, str]) -> str:
     """Every src module, grouped by directory; packages collapsed; crossing edges drawn thick."""
     mods = src_modules(head)
     edges = edge_set(head)
     pairs: dict[tuple[str, str], set[str]] = {}
     for a, b, k in edges:
         pairs.setdefault((a, b), set()).add(EDGE_LABEL.get(k, k))
-    if len(mods) > MAX_NODES:
-        return borders_by_dir(head, set(status))
     groups: dict[str, list[str]] = {}
     for n, m in mods.items():
         groups.setdefault(group_of(m["path"]), []).append(n)
@@ -430,10 +488,17 @@ def diff_section(base: dict, head: dict, base_sha: str) -> dict:
     mods = diff_modules(base, head)
     rows = api_rows(base, head)
     touched = [n for n, d in mods.items() if d["status"] != "same"]
+    found = diff_nodes(base, head, mods)
+    graph = levels(
+        dependency_diff(base, head, mods), dependency_diff_by_dir(base, head, mods), len(found[1]) if found else 0
+    )
     return {
         "base": base_sha,
         "api": rows,
-        "graph": dependency_diff(base, head, mods),
+        # graph: the drawing the page opens with (older pages read only this one);
+        # graph_levels: contract and directory drawings, so the page can switch.
+        "graph": graph[graph["default"]],
+        "graph_levels": graph,
         "impacted": impacted(base, head, mods),
         "modules": {n: d for n, d in mods.items() if d["status"] != "same"},
         "summary": {
@@ -460,10 +525,12 @@ def render_view(head: dict, cycle_base: dict, task_base: dict, traces: list[dict
     task = diff_section(task_base, head, meta.get("task_base", ""))
     cycle = diff_section(cycle_base, head, meta.get("cycle_base", ""))
     reasons = meta.get("trace_reasons", {})
+    borders_view = borders_levels(head, {n: d["status"] for n, d in task["modules"].items()})
     return {
         **meta,
         "diffs": {"cycle": cycle, "task": task},
-        "borders": borders(head, {n: d["status"] for n, d in task["modules"].items()}),
+        "borders": borders_view[borders_view["default"]],
+        "borders_levels": borders_view,
         "sequences": [
             {
                 "test": t["test"],

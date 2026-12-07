@@ -222,6 +222,13 @@ sbx view proto vault          # one page per task; follows new cycles as they la
   `scenarios`, each traced through `forge test --json -vvvv` (calls between
   contracts named by `vm.label`, emitted events, reverts with their error).
 
+Every diagram opens fitted to the pane width (100% switches to natural size). Zoom with
+ctrl/⌘ + wheel, a trackpad or touch pinch, the +/− buttons or a double-click; drag to pan.
+Fullscreen fits the whole diagram to the window (Esc closes it), and SVG ↓ downloads it.
+In a long sequence diagram the participant row stays pinned at the top as you scroll.
+Borders and the dependency diff can be drawn per contract or per directory; above 40
+nodes they open per directory.
+
 Everything is extracted, not written by a model: Slither for structure, ABI and storage,
 forge traces for sequences. Each commit is exported with `git archive` into a temp dir
 inside the container (submodules and `node_modules` symlinked from the worktree), so the
