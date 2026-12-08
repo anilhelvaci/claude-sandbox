@@ -222,6 +222,33 @@ def worktree(name: str, task: str) -> Path:
     return path
 
 
+def fleet_windows(name: str) -> list[str]:
+    """Names of the windows in the sandbox's tmux session 'fleet' (empty if it has none)."""
+    proc = subprocess.run(
+        ["docker", "exec", cname(name), "tmux", "list-windows", "-t", "fleet", "-F", "#W"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc.stdout.split("\n") if proc.returncode == 0 else []
+
+
+def task_state(name: str, task: str, key: str) -> str:
+    """A task's bus state value, read from the host (<clone>/.git/sbx/<task>/state/<key>)."""
+    try:
+        return (repo_dir(name) / ".git" / "sbx" / task / "state" / key).read_text().rstrip("\n")
+    except OSError:
+        return ""
+
+
+def task_done(name: str, task: str) -> bool:
+    return task_state(name, task, "turn") == "maintainer" and task_state(name, task, "turn_reason") == "done"
+
+
+def team_roles(name: str) -> list[str]:
+    return [r for r in ROLES if r != "reviewer" or cfg_get(name, "seats", "x") != "none"]
+
+
 # ---- commands ---------------------------------------------------------------
 
 
@@ -314,20 +341,65 @@ def cmd_agent(args: list[str]) -> int:
     return 0
 
 
+def idle_prompt(task: str) -> str:
+    return (
+        f"You are on an sbx team for task '{task}'. Run 'bus status' and 'bus read'; "
+        "if it's not your turn, wait for a handoff as COMMON describes."
+    )
+
+
 def cmd_tdd(args: list[str]) -> int:
     name = need_name(args)
     task = args[1] if len(args) > 1 else ""
     spec = args[2] if len(args) > 2 else ""
     if not task or not spec:
         die('usage: sbx tdd <name> <task> "<spec, or a path to it in the repo>"')
-    idle = (
-        f"You are on an sbx team for task '{task}'. Run 'bus status' and 'bus read'; "
-        "if it's not your turn, wait for a handoff as COMMON describes."
-    )
+    idle = idle_prompt(task)
     cmd_agent([name, task, "--role", "builder", idle])
-    if cfg_get(name, "seats", "x") != "none":
+    if "reviewer" in team_roles(name):
         cmd_agent([name, task, "--role", "reviewer", idle])
     cmd_agent([name, task, "--role", "tester", f"You hold the first turn on task '{task}'. The spec: {spec}"])
+    if cfg_get(name, "proxy", "off") == "on":
+        cmd_proxy([name])
+    return 0
+
+
+def cmd_resume(args: list[str]) -> int:
+    """Bring a team back after 'sbx stop' (or a Docker or Mac restart): bus state survives, windows don't."""
+    name = need_name(args)
+    task = args[1] if len(args) > 1 else ""
+    bus_root = repo_dir(name) / ".git" / "sbx"
+    if task:
+        if not (repo_dir(name) / ".worktrees" / task).is_dir() or not task_state(name, task, "turn"):
+            die(f"no started task '{task}' in '{name}' (no worktree or bus state); start one with 'sbx tdd'")
+        tasks = [task]
+    else:
+        started = sorted(d.name for d in bus_root.iterdir() if d.is_dir()) if bus_root.is_dir() else []
+        tasks = [
+            t
+            for t in started
+            if (repo_dir(name) / ".worktrees" / t).is_dir() and task_state(name, t, "turn") and not task_done(name, t)
+        ]
+        if not tasks:
+            print(f"no started, unfinished tasks in '{name}'; nothing to resume")
+            return 0
+    ensure_running(name)
+    for t in tasks:
+        if len(tasks) > 1:
+            print(f"##### task {t}", flush=True)
+        windows = fleet_windows(name)
+        for role in team_roles(name):
+            if f"{t}-{role}" in windows:
+                print(f"agent '{t}-{role}' already running")
+            else:
+                cmd_agent([name, t, "--role", role, idle_prompt(t)])
+        turn, reason = task_state(name, t, "turn"), task_state(name, t, "turn_reason") or "?"
+        print(f"turn: {turn} ({reason})")
+        if turn == "maintainer":
+            if reason == "done":
+                print(f"the task is done; to continue, hand the turn back: 'sbx bus {name} {t} handoff <role> \"...\"'")
+            else:
+                print(f"you hold the turn: hand it back with 'sbx bus {name} {t} handoff <role> \"...\"'")
     if cfg_get(name, "proxy", "off") == "on":
         cmd_proxy([name])
     return 0
@@ -337,10 +409,7 @@ def cmd_proxy(args: list[str]) -> int:
     name = need_name(args)
     ensure_running(name)
     c = cname(name)
-    windows = subprocess.run(
-        ["docker", "exec", c, "tmux", "list-windows", "-t", "fleet", "-F", "#W"], text=True, stdout=subprocess.PIPE
-    )
-    if windows.returncode == 0 and "proxy" in windows.stdout.split("\n"):
+    if "proxy" in fleet_windows(name):
         print(f"proxy already running in '{name}' (window 'proxy')")
         return 0
     run(
@@ -834,6 +903,31 @@ COMMANDS = [
           sbx tdd proto vault "implement docs/vault-spec.md"
         """,
         cmd_tdd,
+    ),
+    Command(
+        "resume",
+        "<name> [task]",
+        "bring a team back after 'sbx stop' or a restart",
+        """
+        After 'sbx stop' (or a Docker or Mac restart) the bus state, worktrees and
+        views survive, but the agents' tmux windows don't. This starts the container
+        if needed, then starts each of the task's agents (tester, builder, and the
+        reviewer unless the config says 'seats = none') with a neutral prompt: read
+        the bus, and wait for a handoff if it's not your turn. Unlike 'sbx tdd', it
+        gives nobody the first turn and doesn't resend the spec.
+
+        Roles whose window (<task>-<role>) already exists are skipped, so it's safe
+        to run again. Starts the proxy if the config says 'proxy = on'. Prints whose
+        turn it is, and reminds you if it's yours (after an escalation).
+
+        Refuses a task with no worktree or no bus state: start it with 'sbx tdd'.
+        Without a task, resumes every task that's started and not done.
+
+        examples:
+          sbx resume proto vault
+          sbx resume proto
+        """,
+        cmd_resume,
     ),
     Command(
         "bus",
