@@ -142,6 +142,23 @@ tester: failing tests ──► builder: make them pass ──► reviewer: pane
   base and round, the red tests, the proxy's budget, unread counts and the last panel
   verdict. `sbx bus proto vault log` shows the full event history.
 
+### After `sbx stop` or a restart
+
+Bus state, worktrees and views survive `sbx stop` (and a Docker or Mac restart), but
+the agents' tmux windows don't. Don't rerun `sbx tdd` mid-task: it gives the tester
+the first turn and resends the spec. Instead:
+
+```sh
+sbx resume proto vault    # one task
+sbx resume proto          # every task that's started and not done
+```
+
+This starts the container if needed, then each missing agent (`<task>-<role>`) with a
+neutral prompt: read the bus, and wait for a handoff if it's not your turn. Agents
+whose window is still there are left alone, so it's safe to rerun. It starts the proxy
+if the config says `proxy = on`, then prints whose turn it is, with a reminder if
+it's yours (after an escalation).
+
 ### The pieces
 
 - **Roles** (`roles/`) are generic. The tester edits tests only, the builder edits
@@ -300,6 +317,7 @@ Every command has its own help: `sbx help <command>` or `sbx <command> --help`.
 | `sbx login <name>` | Start claude to log in (once; the login is shared by all sandboxes) |
 | `sbx agent <name> [task] [--role R] [claude args...]` | Start an agent in a tmux window, in `.worktrees/<task>` on `agent/<task>` (no task: the main checkout). `--role tester\|builder\|reviewer` joins the task's team |
 | `sbx tdd <name> <task> <spec>` | Start a tester, builder and reviewer team on one task |
+| `sbx resume <name> [task]` | Bring a team back after `sbx stop` or a restart (no task: every unfinished one) |
 | `sbx bus <name> <task> <bus args>` | The task's bus, as the maintainer (`status`, `read`, `send`, `handoff`, `done`, `log`) |
 | `sbx inbox <name>` | Your unread messages from every team |
 | `sbx proxy <name>` | Start the proxy (it acts only while the config says `proxy = on`) |
