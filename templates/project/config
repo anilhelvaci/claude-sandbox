@@ -44,6 +44,15 @@ check = slither . --fail-on high
 # {file} runs each file on its own (each must fail/pass); {files} runs them together.
 test_only = forge test --match-path {file}
 
+# Environment for the gate's commands, the agents' and proxy's windows and 'sbx shell'
+# (repeatable, NAME=value). The gate rereads it every run; windows get it when they start.
+# env = RPC_URL=http://host.docker.internal:8545
+
+# TCP ports on your Mac (host.docker.internal) the firewall lets the container reach,
+# e.g. a local chain; nothing else of the Mac is reachable. Space-separated or repeated.
+# Takes effect with 'sbx firewall <name>'.
+# host_ports = 8545
+
 # Proxy: stands in for you on escalations (roles/proxy.md), deciding direction and
 # handing the turn on with binding instructions. Off unless 'on'; reread every tick.
 # proxy_grace: seconds an escalation waits for you first; proxy_max: decisions per task

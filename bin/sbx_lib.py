@@ -109,6 +109,20 @@ def conf_get(key: str, default: str = "") -> str:
     return (values[0] if values else "") or default
 
 
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def conf_env() -> dict[str, str]:
+    """The config's 'env = NAME=value' lines (repeatable), for the gate's commands."""
+    env = {}
+    for item in conf_all("env"):
+        key, sep, value = item.partition("=")
+        if not sep or not ENV_NAME.match(key.strip()):
+            die(f"config 'env = {item}': expected NAME=value")
+        env[key.strip()] = value
+    return env
+
+
 # ---- project root -----------------------------------------------------------
 # Config 'root': the directory, relative to the repo, where the project's own
 # tools run (e.g. 'contracts' for a Foundry project in contracts/). The gate runs

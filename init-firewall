@@ -11,7 +11,9 @@ before that, the rules already in place stay untouched.
 What it allows: loopback, DNS, replies to established connections, GitHub's
 published IPv4 ranges, and the IPv4 addresses of every domain in
 /etc/sbx/allowlist/*.txt and /etc/sbx/allowlist.local/*.txt. Everything else
-outbound is rejected, including the host (host.docker.internal). No IPv6 egress.
+outbound is rejected, including the host (host.docker.internal), except the TCP
+ports the project config lists in 'host_ports' (e.g. a local chain on 8545).
+No IPv6 egress.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ import sys
 from typing import NoReturn
 
 SET = "allowed-domains"
+HOST_CHAIN = "SBX_HOST"
+PROJECT_CONFIG = "/etc/sbx/project/config"
 TMP = "allowed-domains-new"
 LISTS = sorted(glob.glob("/etc/sbx/allowlist/*.txt")) + sorted(glob.glob("/etc/sbx/allowlist.local/*.txt"))
 IPV4 = re.compile(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$")
@@ -129,6 +133,47 @@ def install_rules() -> None:
         run("ip6tables", "-P", "OUTPUT", "DROP")
 
 
+def host_ports() -> list[str]:
+    """TCP ports on the host to allow: the project config's 'host_ports' lines
+    (repeatable; each may list several ports, separated by spaces)."""
+    ports: list[str] = []
+    try:
+        with open(PROJECT_CONFIG) as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return ports
+    for line in lines:
+        m = re.match(r"^\s*host_ports\s*=\s*(.*)$", line)
+        if not m:
+            continue
+        for port in m.group(1).split():
+            if not port.isdigit() or not 0 < int(port) < 65536:
+                fail(f"config 'host_ports': '{port}' is not a TCP port")
+            ports.append(port)
+    return sorted(set(ports), key=int)
+
+
+def install_host_rules() -> None:
+    """Rebuilt on every run (unlike SBX_OUT), so a 'host_ports' change takes effect
+    with 'sbx firewall'. Only the listed ports on the host's IP; nothing else of it."""
+    if not succeeds("iptables", "-N", HOST_CHAIN):
+        run("iptables", "-F", HOST_CHAIN)
+    if not succeeds("iptables", "-C", "SBX_OUT", "-j", HOST_CHAIN):
+        run("iptables", "-I", "SBX_OUT", "1", "-j", HOST_CHAIN)
+    ports = host_ports()
+    if not ports:
+        return
+    answer = subprocess.run(["getent", "ahostsv4", "host.docker.internal"], text=True, stdout=subprocess.PIPE).stdout
+    ips = sorted({line.split()[0] for line in answer.split("\n") if line and IPV4.match(line.split()[0])})
+    if not ips:
+        print("WARNING: could not resolve host.docker.internal; host_ports not allowed", flush=True)
+        return
+    for ip in ips:
+        for port in ports:
+            run("iptables", "-A", HOST_CHAIN, "-d", ip, "-p", "tcp", "--dport", port, "-j", "ACCEPT")
+    print(f"Allowed host.docker.internal ({' '.join(ips)}) on TCP {' '.join(ports)}", flush=True)
+
+
 def verify() -> None:
     print("Verifying firewall...", flush=True)
     if succeeds("curl", "-s", "--connect-timeout", "5", "https://example.com"):
@@ -144,4 +189,5 @@ if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
     sys.exit(0)
 build_address_set()
 install_rules()
+install_host_rules()
 verify()

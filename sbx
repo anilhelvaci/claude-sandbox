@@ -106,18 +106,31 @@ def firewall_on(name: str) -> bool:
     return setting == "1"
 
 
-def cfg_get(name: str, key: str, default: str = "") -> str:
-    """Read a key from the sandbox's project config (host side)."""
+def cfg_all(name: str, key: str) -> list[str]:
+    """Every value of a (repeatable) key in the sandbox's project config (host side)."""
     try:
         lines = (project_dir(name) / "config").read_text().split("\n")
     except OSError:
         lines = []
     prefix = re.compile(r"^\s*" + re.escape(key) + r"\s*=\s*")
-    for line in lines:
-        m = prefix.match(line)
-        if m:
-            return line[m.end() :] or default
-    return default
+    return [line[m.end() :].rstrip() for line in lines for m in [prefix.match(line)] if m]
+
+
+def cfg_get(name: str, key: str, default: str = "") -> str:
+    """Read a key from the sandbox's project config (host side)."""
+    values = cfg_all(name, key)
+    return (values[0] if values else "") or default
+
+
+def cfg_env_flags(name: str) -> list[str]:
+    """The config's 'env = NAME=value' lines as '-e NAME=value' (tmux new-window, docker exec)."""
+    flags = []
+    for item in cfg_all(name, "env"):
+        key, sep, value = item.partition("=")
+        if not sep or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key.strip()):
+            die(f"config 'env = {item}': expected NAME=value")
+        flags += ["-e", f"{key.strip()}={value}"]
+    return flags
 
 
 # ---- containers -------------------------------------------------------------
@@ -313,12 +326,12 @@ def cmd_agent(args: list[str]) -> int:
         path = worktree(name, task)
     # The remaining arguments go to claude, quoted for the shell tmux starts.
     claude_args = "".join(shlex.quote(a) + " " for a in rest) if rest else "'' "
-    window, env, system_prompt = task, [], ""
+    window, env, system_prompt = task, cfg_env_flags(name), ""
     if role:
         if role not in ROLES:
             die(f"unknown role '{role}' (tester, builder, reviewer)")
         window = f"{task}-{role}"
-        env = ["-e", f"SBX_TASK={task}", "-e", f"SBX_ROLE={role}"]
+        env += ["-e", f"SBX_TASK={task}", "-e", f"SBX_ROLE={role}"]
         run("docker", "exec", "-w", str(path), "-e", f"SBX_TASK={task}", c, "/opt/sbx/bin/bus", "init", quiet=True)
         system_prompt = f'--append-system-prompt "$(/opt/sbx/bin/role-prompt {role})" '
     run(
@@ -425,6 +438,7 @@ def cmd_proxy(args: list[str]) -> int:
         "proxy",
         "-c",
         str(repo_dir(name)),
+        *cfg_env_flags(name),
         "/opt/sbx/bin/proxy loop; exec bash",
     )
     setting, grace = cfg_get(name, "proxy", "off"), cfg_get(name, "proxy_grace", "600")
@@ -730,12 +744,12 @@ def cmd_attach(args: list[str]) -> int:
 def cmd_shell(args: list[str]) -> int:
     name = need_name(args)
     task = args[1] if len(args) > 1 else ""
-    where, env = repo_dir(name), []
+    where, env = repo_dir(name), cfg_env_flags(name)
     if task:
         where = repo_dir(name) / ".worktrees" / task
         if not where.is_dir():
             die(f"no task '{task}' (no {where})")
-        env = ["-e", f"SBX_TASK={task}"]
+        env += ["-e", f"SBX_TASK={task}"]
     ensure_running(name)
     exec_interactive("docker", "exec", "-it", "-w", str(where), *env, cname(name), "bash")
     return 0
