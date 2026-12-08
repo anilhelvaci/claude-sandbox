@@ -288,7 +288,8 @@ git merge FETCH_HEAD           # or cherry-pick
 
 On by default. Outbound traffic is limited to DNS, GitHub (its published IP ranges) and
 the domains in the allowlist files. Everything else is rejected, including services on
-your Mac. There's no IPv6 egress at all.
+your Mac, except the ports the project config lists in `host_ports`. There's no IPv6
+egress at all.
 
 - All sandboxes: edit `allowlist/default.txt`.
 - One sandbox: add `~/sandboxes/<name>/allowlist/<anything>.txt`.
@@ -296,6 +297,10 @@ your Mac. There's no IPv6 egress at all.
   that worked starts failing after a few hours (CDN IPs rotate). It prints each allowed
   domain with its addresses, then verifies that example.com is blocked and that GitHub
   and Anthropic are reachable.
+- A service on your Mac, e.g. a local chain on 8545: `host_ports = 8545` in the project
+  config, then `sbx firewall <name>`. Only those ports of `host.docker.internal` open;
+  reach it from inside at `http://host.docker.internal:8545` (an `env` line in the config
+  can hand that URL to the tests).
 - Without the firewall: `SBX_FIREWALL=0 sbx new ...`. The setting sticks to the sandbox:
   it's stored in `sandboxes/<name>/firewall`, and changing it takes `sbx rm` and starting
   again.
@@ -377,6 +382,8 @@ setups.
 | `build`, `test`, `check` | `gate green`: build (optional), the full suite (required), then each `check` |
 | `test_files` | Optional: which test paths are runnable test files, e.g. `test_*.py */test_*.py`. Only these go to `test_only`; fixtures and helpers under `test_paths` don't. Unset: every test path is runnable |
 | `test_only` | Runs only the given test files; must contain `{file}` (each file on its own) or `{files}` (all together) |
+| `env` | `NAME=value`, repeatable: exported to the gate's commands (reread every run), the agents' and proxy's windows (when they start) and `sbx shell` |
+| `host_ports` | TCP ports on your Mac the container may reach at `host.docker.internal`, e.g. `8545` for a local chain; space-separated or repeated. Applied by `sbx firewall <name>` |
 | `seats` | Juror seats from `roles/jurors/`, or `none` for no reviewer (default: all four) |
 | `seat_model`, `seat_timeout` | Model and timeout in seconds (default 900) for each seat |
 | `max_rounds` | Review rounds per cycle before escalating to you (default 4) |

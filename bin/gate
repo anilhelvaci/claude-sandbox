@@ -8,6 +8,7 @@ agents run them by hand to check their work early. Exit 0 = pass.
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -40,7 +41,13 @@ def run_logged(cmd: str, log: Path) -> bool:
     to <log>; True on success."""
     with open(log, "w") as out:
         return (
-            subprocess.run(["bash", "-c", cmd], stdout=out, stderr=subprocess.STDOUT, cwd=lib.project_cwd()).returncode
+            subprocess.run(
+                ["bash", "-c", cmd],
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                cwd=lib.project_cwd(),
+                env={**os.environ, **lib.conf_env()},
+            ).returncode
             == 0
         )
 
