@@ -22,6 +22,7 @@ from typing import NoReturn
 HERE = Path(os.path.abspath(os.path.dirname(__file__)))
 sys.dont_write_bytecode = True  # keep bin/ free of __pycache__ (it's mounted into every container)
 sys.path.insert(0, str(HERE / "bin"))
+import sbx_lib  # noqa: E402  (config parsing, shared with the container side)
 from sbx_cli import CLI, Command  # noqa: E402
 
 SBX_HOME = Path(os.environ.get("SBX_HOME") or os.path.expanduser("~/sandboxes"))
@@ -106,26 +107,42 @@ def firewall_on(name: str) -> bool:
     return setting == "1"
 
 
-def cfg_all(name: str, key: str) -> list[str]:
-    """Every value of a (repeatable) key in the sandbox's project config (host side)."""
+def profiles(name: str) -> list[str]:
+    """The sandbox's profiles: project/profiles/<profile>.config."""
+    d = project_dir(name) / "profiles"
+    return sorted(f.name[: -len(".config")] for f in d.glob("*.config")) if d.is_dir() else []
+
+
+def cfg_pairs(name: str, task: str = "") -> list[tuple[str, str]]:
+    """The effective config (host side): the sandbox's base config, with the task's
+    profile layered on if it has one (the same merge as sbx_lib.config_pairs)."""
     try:
-        lines = (project_dir(name) / "config").read_text().split("\n")
+        base = sbx_lib.parse_config((project_dir(name) / "config").read_text())
     except OSError:
-        lines = []
-    prefix = re.compile(r"^\s*" + re.escape(key) + r"\s*=\s*")
-    return [line[m.end() :].rstrip() for line in lines for m in [prefix.match(line)] if m]
+        base = []
+    profile = task_state(name, task, "profile") if task else ""
+    if not profile:
+        return base
+    path = sbx_lib.profile_file(project_dir(name), profile)
+    if not path.is_file():
+        die(f"task '{task}' has profile '{profile}' but there's no {path}")
+    return sbx_lib.merge_config(base, sbx_lib.parse_config(path.read_text()))
 
 
-def cfg_get(name: str, key: str, default: str = "") -> str:
-    """Read a key from the sandbox's project config (host side)."""
-    values = cfg_all(name, key)
+def cfg_all(name: str, key: str, task: str = "") -> list[str]:
+    """Every value of a (repeatable) key: the base config, or the task's effective config."""
+    return [value for k, value in cfg_pairs(name, task) if k == key]
+
+
+def cfg_get(name: str, key: str, default: str = "", task: str = "") -> str:
+    values = cfg_all(name, key, task)
     return (values[0] if values else "") or default
 
 
-def cfg_env_flags(name: str) -> list[str]:
+def cfg_env_flags(name: str, task: str = "") -> list[str]:
     """The config's 'env = NAME=value' lines as '-e NAME=value' (tmux new-window, docker exec)."""
     flags = []
-    for item in cfg_all(name, "env"):
+    for item in cfg_all(name, "env", task):
         key, sep, value = item.partition("=")
         if not sep or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key.strip()):
             die(f"config 'env = {item}': expected NAME=value")
@@ -216,9 +233,29 @@ def start_container(name: str) -> None:
     run(*cmd, *args, SBX_IMAGE, quiet=True)
 
 
-def worktree(name: str, task: str) -> Path:
+def task_base(name: str, from_ref: str = "") -> str:
+    """Where a new task branches from: <from_ref>, else the main checkout's upstream
+    (e.g. host/main), else its HEAD. A remote-tracking ref is fetched first, so a
+    new task starts from the latest work without updating the main checkout."""
+    repo = str(repo_dir(name))
+    ref = from_ref or output(
+        "git", "-C", repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", check=False
+    )
+    if not ref:
+        return "HEAD"
+    remote = ref.split("/", 1)[0]
+    if "/" in ref and remote in output("git", "-C", repo, "remote", check=False).split():
+        if subprocess.run(["git", "-C", repo, "fetch", "--quiet", remote], stdout=sys.stderr).returncode != 0:
+            warn(f"couldn't fetch '{remote}'; branching from the {ref} we already have")
+    if not succeeds("git", "-C", repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"):
+        die(f"no commit '{ref}' in the clone (--from takes a branch, remote branch, tag or sha)")
+    return ref
+
+
+def worktree(name: str, task: str, from_ref: str = "") -> Path:
     """Create .worktrees/<task> on branch agent/<task> if needed; return its path.
 
+    A new branch starts from task_base(); an existing agent/<task> is reused.
     Created from the host: .git/config is read-only inside the container.
     """
     repo = repo_dir(name)
@@ -226,13 +263,86 @@ def worktree(name: str, task: str) -> Path:
     if not path.is_dir():
         git = ["git", "-C", str(repo), "worktree", "add"]
         if succeeds("git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/agent/{task}"):
+            if from_ref:
+                warn(f"branch agent/{task} exists; reusing it (--from {from_ref} ignored)")
             cmd = [*git, str(path), f"agent/{task}"]
         else:
-            cmd = [*git, "-b", f"agent/{task}", str(path)]
+            base = task_base(name, from_ref)
+            sha = output("git", "-C", str(repo), "rev-parse", "--short", base, check=False)
+            print(f"task '{task}': new branch agent/{task} from {base} ({sha})")
+            cmd = [*git, "--no-track", "-b", f"agent/{task}", str(path), base]
         rc = subprocess.run(cmd, stdout=sys.stderr).returncode
         if rc != 0:
             sys.exit(rc)
+    elif from_ref:
+        warn(f"task '{task}' exists; --from {from_ref} ignored")
     return path
+
+
+def set_task_profile(name: str, task: str, profile: str) -> None:
+    """Record <profile> for <task> in its bus state (from the host; the bus reads it in the container).
+    A task keeps the profile it was given: a different one is refused."""
+    if not sbx_lib.PROFILE_NAME.match(profile) or not sbx_lib.profile_file(project_dir(name), profile).is_file():
+        have = ", ".join(profiles(name)) or "none yet"
+        die(f"no profile '{profile}' ({sbx_lib.profile_file(project_dir(name), profile)}; have: {have})")
+    recorded = task_state(name, task, "profile")
+    if recorded and recorded != profile:
+        die(f"task '{task}' uses profile '{recorded}', not '{profile}'")
+    if not recorded:
+        state = repo_dir(name) / ".git" / "sbx" / task / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "profile").write_text(profile + "\n")
+        print(f"task '{task}': profile '{profile}'")
+
+
+def run_setup(name: str, task: str) -> None:
+    """The task's setup hooks, in its worktree root: every 'setup_host' on the Mac (e.g.
+    submodules: .git/config is read-only inside), then every 'setup' in the container
+    (e.g. yarn install), with the config's env. Stops at the first failure."""
+    path = repo_dir(name) / ".worktrees" / task
+    for cmd in cfg_all(name, "setup_host", task):
+        print(f"setup (host): {cmd}", flush=True)
+        rc = subprocess.run(["bash", "-c", cmd], cwd=path).returncode
+        if rc != 0:
+            die(f"setup_host failed (exit {rc}): {cmd}\nfix it, then rerun: sbx setup {name} {task}")
+    cmds = cfg_all(name, "setup", task)
+    if cmds:
+        ensure_running(name)
+    for cmd in cmds:
+        print(f"setup: {cmd}", flush=True)
+        env = ["-e", f"SBX_TASK={task}", *cfg_env_flags(name, task)]
+        rc = subprocess.run(["docker", "exec", "-w", str(path), *env, cname(name), "bash", "-c", cmd]).returncode
+        if rc != 0:
+            die(f"setup failed (exit {rc}): {cmd}\nfix it, then rerun: sbx setup {name} {task}")
+
+
+def prepare_task(name: str, task: str, profile: str = "", from_ref: str = "") -> Path:
+    """What a task needs before its agents start: the worktree (new: from a fresh
+    base), the profile, and on creation the setup hooks. Returns the worktree."""
+    if profile:  # check before creating anything
+        recorded = task_state(name, task, "profile")
+        if recorded and recorded != profile:
+            die(f"task '{task}' uses profile '{recorded}', not '{profile}'")
+        if not sbx_lib.PROFILE_NAME.match(profile) or not sbx_lib.profile_file(project_dir(name), profile).is_file():
+            have = ", ".join(profiles(name)) or "none yet"
+            die(f"no profile '{profile}' ({sbx_lib.profile_file(project_dir(name), profile)}; have: {have})")
+    created = not (repo_dir(name) / ".worktrees" / task).is_dir()
+    path = worktree(name, task, from_ref)
+    if profile:
+        set_task_profile(name, task, profile)
+    if created:
+        run_setup(name, task)
+    return path
+
+
+def take_options(args: list[str], names: tuple[str, ...]) -> tuple[dict[str, str], list[str]]:
+    """Leading '--opt value' pairs (opt in <names>) off <args>; returns (options, the rest)."""
+    opts: dict[str, str] = {}
+    while args and args[0] in names:
+        if len(args) < 2 or not args[1]:
+            die(f"{args[0]} needs a value")
+        opts[args[0]], args = args[1], args[2:]
+    return opts, args
 
 
 def fleet_windows(name: str) -> list[str]:
@@ -258,8 +368,8 @@ def task_done(name: str, task: str) -> bool:
     return task_state(name, task, "turn") == "maintainer" and task_state(name, task, "turn_reason") == "done"
 
 
-def team_roles(name: str) -> list[str]:
-    return [r for r in ROLES if r != "reviewer" or cfg_get(name, "seats", "x") != "none"]
+def team_roles(name: str, task: str = "") -> list[str]:
+    return [r for r in ROLES if r != "reviewer" or cfg_get(name, "seats", "x", task) != "none"]
 
 
 # ---- commands ---------------------------------------------------------------
@@ -310,23 +420,23 @@ def cmd_new(args: list[str]) -> int:
 def cmd_agent(args: list[str]) -> int:
     name = need_name(args)
     task = args[1] if len(args) > 1 else ""
-    rest = args[2:]
-    role = ""
-    if rest and rest[0] == "--role":
-        if len(rest) < 2 or not rest[1]:
-            die("--role needs tester, builder or reviewer")
-        role, rest = rest[1], rest[2:]
+    if task.startswith("--"):
+        die("the task comes before the options: sbx agent <name> <task> [--role R] [--profile P] [--from REF] ...")
+    if task == "main":
+        die("'main' is the main checkout's name; give the task another name")
+    opts, rest = take_options(args[2:], ("--role", "--profile", "--from"))
+    role = opts.get("--role", "")
+    if not task and opts:
+        die("--role, --profile and --from need a task (a worktree)")
     ensure_running(name)
     c = cname(name)
     if not task:
-        if role:
-            die("--role needs a task (the team shares its worktree)")
         path, task = repo_dir(name), "main"
     else:
-        path = worktree(name, task)
+        path = prepare_task(name, task, opts.get("--profile", ""), opts.get("--from", ""))
     # The remaining arguments go to claude, quoted for the shell tmux starts.
     claude_args = "".join(shlex.quote(a) + " " for a in rest) if rest else "'' "
-    window, env, system_prompt = task, cfg_env_flags(name), ""
+    window, env, system_prompt = task, cfg_env_flags(name, "" if task == "main" else task), ""
     if role:
         if role not in ROLES:
             die(f"unknown role '{role}' (tester, builder, reviewer)")
@@ -364,12 +474,17 @@ def idle_prompt(task: str) -> str:
 def cmd_tdd(args: list[str]) -> int:
     name = need_name(args)
     task = args[1] if len(args) > 1 else ""
-    spec = args[2] if len(args) > 2 else ""
-    if not task or not spec:
-        die('usage: sbx tdd <name> <task> "<spec, or a path to it in the repo>"')
+    opts, rest = take_options(args[2:], ("--profile", "--from"))
+    spec = rest[0] if rest else ""
+    if not task or task.startswith("--") or not spec or len(rest) > 1:
+        die('usage: sbx tdd <name> <task> [--profile P] [--from REF] "<spec, or a path to it in the repo>"')
+    if task == "main":
+        die("'main' is the main checkout's name; give the task another name")
+    ensure_running(name)
+    prepare_task(name, task, opts.get("--profile", ""), opts.get("--from", ""))
     idle = idle_prompt(task)
     cmd_agent([name, task, "--role", "builder", idle])
-    if "reviewer" in team_roles(name):
+    if "reviewer" in team_roles(name, task):
         cmd_agent([name, task, "--role", "reviewer", idle])
     cmd_agent([name, task, "--role", "tester", f"You hold the first turn on task '{task}'. The spec: {spec}"])
     if cfg_get(name, "proxy", "off") == "on":
@@ -401,7 +516,7 @@ def cmd_resume(args: list[str]) -> int:
         if len(tasks) > 1:
             print(f"##### task {t}", flush=True)
         windows = fleet_windows(name)
-        for role in team_roles(name):
+        for role in team_roles(name, t):
             if f"{t}-{role}" in windows:
                 print(f"agent '{t}-{role}' already running")
             else:
@@ -415,6 +530,28 @@ def cmd_resume(args: list[str]) -> int:
                 print(f"you hold the turn: hand it back with 'sbx bus {name} {t} handoff <role> \"...\"'")
     if cfg_get(name, "proxy", "off") == "on":
         cmd_proxy([name])
+    return 0
+
+
+def cmd_setup(args: list[str]) -> int:
+    """Rerun a task's setup hooks (after fixing one, or for a task made before them);
+    with --profile, first give a task that has none its profile."""
+    name = need_name(args)
+    task = args[1] if len(args) > 1 else ""
+    opts, rest = take_options(args[2:], ("--profile",))
+    if not task or task.startswith("--") or rest:
+        die("usage: sbx setup <name> <task> [--profile P]")
+    if not (repo_dir(name) / ".worktrees" / task).is_dir():
+        die(f"no task '{task}' in '{name}' (no worktree); 'sbx tdd' or 'sbx agent' creates it")
+    if "--profile" in opts:
+        set_task_profile(name, task, opts["--profile"])
+    if not cfg_all(name, "setup_host", task) and not cfg_all(name, "setup", task):
+        profile = task_state(name, task, "profile")
+        where = f" or profile '{profile}'" if profile else ""
+        print(f"no setup or setup_host in the config{where}; nothing to run")
+        return 0
+    run_setup(name, task)
+    print(f"setup done for '{task}'")
     return 0
 
 
@@ -749,7 +886,7 @@ def cmd_shell(args: list[str]) -> int:
         where = repo_dir(name) / ".worktrees" / task
         if not where.is_dir():
             die(f"no task '{task}' (no {where})")
-        env += ["-e", f"SBX_TASK={task}"]
+        env = [*cfg_env_flags(name, task), "-e", f"SBX_TASK={task}"]
     ensure_running(name)
     exec_interactive("docker", "exec", "-it", "-w", str(where), *env, cname(name), "bash")
     return 0
@@ -874,21 +1011,30 @@ COMMANDS = [
     ),
     Command(
         "agent",
-        "<name> [task] [--role R] [claude args...]",
+        "<name> [task] [--role R] [--profile P] [--from REF] [claude args...]",
         "start an agent in its own tmux window and worktree",
         """
         Starts Claude Code (with --dangerously-skip-permissions; the container is the
         sandbox) in a new window of the sandbox's tmux session 'fleet'.
 
-          task        the agent works in .worktrees/<task> on branch agent/<task>
-                      (created from the host if needed; an existing branch is reused).
-                      Omit it to work in the main checkout (window 'main').
-          --role R    tester, builder or reviewer: join the task's team. Must come
-                      right after the task. Starts the task's bus (bus init), names
-                      the window <task>-<role>, exports SBX_TASK and SBX_ROLE, and
-                      appends the role's prompt (role-prompt R) to claude's system
-                      prompt. Needs a task: the team shares its worktree.
-          claude args everything else goes to claude, e.g. the first prompt.
+          task          the agent works in .worktrees/<task> on branch agent/<task>
+                        (created from the host if needed; an existing branch is
+                        reused). A new branch starts from the main checkout's
+                        upstream (e.g. host/main), fetched first, so it has the
+                        latest work without updating the main checkout. A new
+                        worktree runs the config's setup hooks ('sbx help setup').
+                        Omit the task to work in the main checkout (window 'main').
+          --role R      tester, builder or reviewer: join the task's team. Starts
+                        the task's bus (bus init), names the window <task>-<role>,
+                        exports SBX_TASK and SBX_ROLE, and appends the role's prompt
+                        (role-prompt R) to claude's system prompt.
+          --profile P   the task works with project/profiles/P.config on top of the
+                        sandbox's config (recorded once; a task keeps its profile).
+          --from REF    a new task's branch starts here instead: a branch, remote
+                        branch (fetched first), tag or sha.
+          claude args   everything else goes to claude, e.g. the first prompt.
+
+        The options come right after the task, in any order, and need one.
 
         When claude exits the window drops to a bash shell, so you can see what
         happened. Prints the worktree and branch; watch it with 'sbx attach'.
@@ -897,13 +1043,14 @@ COMMANDS = [
           sbx agent proto api "build the REST API"
           sbx agent proto ui --model opus "build the frontend"
           sbx agent proto vault --role reviewer "join the team"
+          sbx agent proto sdk --profile js --from host/develop "build the client"
           sbx agent proto
         """,
         cmd_agent,
     ),
     Command(
         "tdd",
-        "<name> <task> <spec>",
+        "<name> <task> [--profile P] [--from REF] <spec>",
         "start a tester, builder and reviewer team on one task",
         """
         Starts the team on .worktrees/<task>: a builder and a reviewer (skipped when
@@ -911,10 +1058,16 @@ COMMANDS = [
         who holds the first turn and gets <spec>: the spec itself, or a path to it in
         the repo. If the config says 'proxy = on', also starts the proxy.
 
+        A new task's worktree is set up first, as 'sbx agent' does: a branch from the
+        freshly fetched upstream (or --from REF), the profile (--profile P: the task
+        uses project/profiles/P.config on top of the sandbox's config, for good),
+        then the setup hooks.
+
         Then follow along with 'sbx attach', 'sbx inbox' and 'sbx bus <name> <task> status'.
 
-        example:
+        examples:
           sbx tdd proto vault "implement docs/vault-spec.md"
+          sbx tdd proto sdk --profile js "implement docs/sdk-spec.md"
         """,
         cmd_tdd,
     ),
@@ -942,6 +1095,31 @@ COMMANDS = [
           sbx resume proto
         """,
         cmd_resume,
+    ),
+    Command(
+        "setup",
+        "<name> <task> [--profile P]",
+        "rerun a task's setup hooks (or give an existing task a profile)",
+        """
+        A new task's worktree is a fresh checkout: no node_modules, empty submodules.
+        The config (or the task's profile) can prepare it, in the worktree's root:
+
+          setup_host = <cmd>   run on your Mac first (repeatable), e.g.
+                               git submodule update --init --recursive
+                               (.git/config is read-only inside the container)
+          setup = <cmd>        then run in the container (repeatable), with the
+                               config's env, e.g. yarn install
+
+        'sbx tdd' and 'sbx agent' run them once, when they create the worktree; the
+        first failure stops there. 'sbx setup' runs them again: after fixing one, or
+        for a task created before them. --profile first gives a task that has no
+        profile yet this one (a task keeps the profile it has).
+
+        examples:
+          sbx setup proto sdk
+          sbx setup proto js-client --profile js
+        """,
+        cmd_setup,
     ),
     Command(
         "bus",

@@ -19,8 +19,10 @@ objects.githubusercontent.com
 release-assets.githubusercontent.com
 codeload.github.com
 
-# npm
+# npm, and yarn through corepack (the yarn release, and yarn 4's default registry)
 registry.npmjs.org
+repo.yarnpkg.com
+registry.yarnpkg.com
 
 # Python
 pypi.org
