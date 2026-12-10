@@ -12,7 +12,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       iptables ipset iproute2 dnsutils aggregate \
  && curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - \
  && apt-get install -y --no-install-recommends nodejs \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && corepack enable
+
+# yarn/pnpm through corepack (a project's packageManager pins the version). Agents
+# can't answer corepack's "download?" prompt, so don't ask. The download itself needs
+# repo.yarnpkg.com (and registry.yarnpkg.com for yarn 4) in an allowlist.
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
 # Firewall (init-firewall is a Python script; python3 is installed above).
 # The non-root user may run the firewall script via sudo (no

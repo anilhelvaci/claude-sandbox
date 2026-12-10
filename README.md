@@ -92,6 +92,11 @@ claude-sandbox/bin, roles, skills    ── ro ──►  /opt/sbx/{bin,roles,sk
    after the task goes to claude, e.g. `--model opus`. Omit the task to work in the main
    checkout. When claude exits, the window drops to a bash shell so you can see what
    happened.
+
+   A new task's branch starts from the main checkout's upstream (`host/<branch>`),
+   fetched first: it has your latest commits without you updating the clone. `--from
+   <ref>` starts it elsewhere (a branch, `host/<other>`, a tag or a sha). The new
+   worktree then runs the config's setup hooks (see [Profiles and setup](#profiles-and-setup)).
 4. **Watch and steer.** `sbx attach proto` puts you in the fleet: `Ctrl-b <n>` or
    `Ctrl-b w` switches windows, `Ctrl-b d` detaches (the agents keep running). Open
    `~/sandboxes/proto/repo` in your editor; you and the agents see each other's
@@ -158,6 +163,54 @@ neutral prompt: read the bus, and wait for a handoff if it's not your turn. Agen
 whose window is still there are left alone, so it's safe to rerun. It starts the proxy
 if the config says `proxy = on`, then prints whose turn it is, with a reminder if
 it's yours (after an escalation).
+
+### Profiles and setup
+
+One sandbox, one container, a worktree per task, and tasks needn't share a stack: in
+a monorepo a Solidity team and a JS team can run side by side. The roles stay the same
+for every stack; what differs is the config (gate commands, `root`, paths) and the
+skills each role is told to use.
+
+- `project/config` is the sandbox's **base** config: what every task shares
+  (`host_ports`, the proxy, common `protected` paths, `env`).
+- `project/profiles/<profile>.config` holds a stack's settings, in the same format.
+  `sbx tdd proto sdk --profile js "..."` (or `sbx agent ... --profile js`) records the
+  profile in the task's bus state, so the bus, gate, panel, proxy, atlas and `sbx
+  resume` all see it without being told again. A task keeps its profile.
+- The task's **effective** config is the base with the profile on top: a key the
+  profile sets replaces the base's values for that key, except `env`, `protected` and
+  `scratch`, which add to them. A task with no profile uses the base alone.
+  `role-prompt <role>` shows an agent's effective config.
+- `host_ports` is read from the base config only (the firewall is the container's).
+- The role notes (`tester.md`...) are shared by every profile; put stack knowledge in
+  skills (`skills.<role>` in the profile; install them once with `sbx skills`).
+
+A new worktree is a fresh checkout: no `node_modules`, empty submodules. Setup hooks
+prepare it, in the worktree's root, once, when `sbx tdd` or `sbx agent` creates it:
+
+```
+setup_host = git submodule update --init --recursive   # on your Mac (.git/config is read-only inside)
+setup = yarn install                                   # then in the container, with the config's env
+```
+
+Both repeat and both may go in a profile. The first failure stops; fix it and run
+`sbx setup proto sdk`. `sbx setup proto old-task --profile js` gives an existing task
+without a profile one, then runs the hooks.
+
+```
+# project/profiles/js.config
+stack = js
+root = besu-integration
+test_paths = besu-integration/*.test.js
+test_files = *.test.js
+protected = contracts/
+test = yarn test
+test_only = yarn test {file}
+check = cd .. && yarn eslint besu-integration
+atlas = off
+setup = yarn install
+setup = cd besu-integration && yarn install
+```
 
 ### The pieces
 
@@ -320,8 +373,9 @@ Every command has its own help: `sbx help <command>` or `sbx <command> --help`.
 | `sbx build [docker build args]` | Build the image (again, to update Claude Code), e.g. `--build-arg WITH_FOUNDRY=0` |
 | `sbx new <name> <src> [branch]` | Clone `<src>` into `$SBX_HOME/<name>/repo` and start its container |
 | `sbx login <name>` | Start claude to log in (once; the login is shared by all sandboxes) |
-| `sbx agent <name> [task] [--role R] [claude args...]` | Start an agent in a tmux window, in `.worktrees/<task>` on `agent/<task>` (no task: the main checkout). `--role tester\|builder\|reviewer` joins the task's team |
-| `sbx tdd <name> <task> <spec>` | Start a tester, builder and reviewer team on one task |
+| `sbx agent <name> [task] [--role R] [--profile P] [--from REF] [claude args...]` | Start an agent in a tmux window, in `.worktrees/<task>` on `agent/<task>` (no task: the main checkout). `--role tester\|builder\|reviewer` joins the task's team; `--profile` and `--from` as for `tdd` |
+| `sbx tdd <name> <task> [--profile P] [--from REF] <spec>` | Start a tester, builder and reviewer team on one task. A new task branches from the freshly fetched upstream (or `REF`), takes profile `P`, then runs the setup hooks |
+| `sbx setup <name> <task> [--profile P]` | Rerun a task's setup hooks; `--profile` first gives a task without one a profile |
 | `sbx resume <name> [task]` | Bring a team back after `sbx stop` or a restart (no task: every unfinished one) |
 | `sbx bus <name> <task> <bus args>` | The task's bus, as the maintainer (`status`, `read`, `send`, `handoff`, `done`, `log`) |
 | `sbx inbox <name>` | Your unread messages from every team |
@@ -369,7 +423,8 @@ Who you are on the bus comes from `SBX_ROLE` and `SBX_TASK`; `sbx agent --role` 
 The format is `key = value`, one per line. A key may repeat, and `#` starts a comment
 only at the start of a line. Edits take effect immediately. See
 `templates/project/config` for a commented example, including TypeScript and Python
-setups.
+setups. A profile (`project/profiles/<profile>.config`) takes the same keys, layered on
+top for the tasks that use it (see [Profiles and setup](#profiles-and-setup)).
 
 | Key | Meaning |
 |---|---|
@@ -383,7 +438,8 @@ setups.
 | `test_files` | Optional: which test paths are runnable test files, e.g. `test_*.py */test_*.py`. Only these go to `test_only`; fixtures and helpers under `test_paths` don't. Unset: every test path is runnable |
 | `test_only` | Runs only the given test files; must contain `{file}` (each file on its own) or `{files}` (all together) |
 | `env` | `NAME=value`, repeatable: exported to the gate's commands (reread every run), the agents' and proxy's windows (when they start) and `sbx shell` |
-| `host_ports` | TCP ports on your Mac the container may reach at `host.docker.internal`, e.g. `8545` for a local chain; space-separated or repeated. Applied by `sbx firewall <name>` |
+| `host_ports` | TCP ports on your Mac the container may reach at `host.docker.internal`, e.g. `8545` for a local chain; space-separated or repeated. Applied by `sbx firewall <name>`. Base config only |
+| `setup_host`, `setup` | Commands that prepare a new worktree, in its root: `setup_host` on your Mac, then `setup` in the container (both repeatable). Run once on creation; `sbx setup` reruns them |
 | `seats` | Juror seats from `roles/jurors/`, or `none` for no reviewer (default: all four) |
 | `seat_model`, `seat_timeout` | Model and timeout in seconds (default 900) for each seat |
 | `max_rounds` | Review rounds per cycle before escalating to you (default 4) |
@@ -431,13 +487,13 @@ $SBX_HOME/<name>/
   repo/                the clone (.worktrees/<task> for each task)
   repo/.git/sbx/<task>/
     inbox/<role>/{unread,read}/   messages
-    state/                        turn, bases, round, cycle tests, proxy counters
+    state/                        turn, bases, round, cycle tests, proxy counters, profile
     log                           event log
     reviews/<time>/, reviews/latest   panel runs (seat outputs, findings.txt, verdict)
     views/                        atlas: manifest.json, <n>-<sha>/view.json, cache/, atlas.log
     gate/                         gate logs
     proxy-decisions.md            every proxy decision
-  project/             config, role notes, proxy.md, skills/
+  project/             config, profiles/<profile>.config, role notes, proxy.md, skills/
   allowlist/           this sandbox's extra domains
   firewall             1 or 0, fixed at creation
 ```

@@ -89,19 +89,66 @@ def git(*args: str, quiet: bool = False, check: bool = True) -> str:
 # ---- project config ---------------------------------------------------------
 # "key = value" lines; '#' starts a full-line comment; a key may repeat (e.g.
 # several 'check' lines). conf_all returns every value, conf_get the first.
+#
+# Profiles: <project>/config is the sandbox's base config; a task may also have
+# a profile (recorded in its bus state by 'sbx tdd/agent --profile'), whose file
+# <project>/profiles/<profile>.config is layered on top: a key the profile sets
+# replaces the base's values for that key, except the ADDITIVE_KEYS, whose values
+# add to the base's. Tasks without a profile see the base config alone. The host
+# (sbx) merges the same way, with these same functions.
+
+ADDITIVE_KEYS = ("env", "protected", "scratch")
+PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+CONFIG_LINE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.*)$")
+
+
+def parse_config(text: str) -> list[tuple[str, str]]:
+    """(key, value) pairs in file order; comments and other lines skipped."""
+    pairs = []
+    for line in split_lines(text):
+        m = CONFIG_LINE.match(line)
+        if m:
+            pairs.append((m.group(1), m.group(2).rstrip()))
+    return pairs
+
+
+def merge_config(base: list[tuple[str, str]], profile: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The profile's keys replace the base's, except ADDITIVE_KEYS, which add (profile last, so it wins)."""
+    replaced = {key for key, _ in profile if key not in ADDITIVE_KEYS}
+    return [(k, v) for k, v in base if k not in replaced] + profile
+
+
+def profile_file(project: Path, profile: str) -> Path:
+    return project / "profiles" / f"{profile}.config"
+
+
+def task_profile() -> str:
+    """The current task's profile (<bus>/state/profile), or '' (none, or not in a task's worktree)."""
+    bus = find_bus_dir()
+    return read_text(bus / "state" / "profile") if bus else ""
+
+
+def config_pairs() -> list[tuple[str, str]]:
+    """The effective config: the base, with the task's profile (if any) layered on."""
+    base = parse_config(read_text(SBX_PROJECT / "config"))
+    profile = task_profile()
+    if not profile:
+        return base
+    path = profile_file(SBX_PROJECT, profile)
+    if not path.is_file():
+        die(f"task profile '{profile}' but no {path}")
+    return merge_config(base, parse_config(path.read_text()))
+
+
+def config_label() -> str:
+    """Where the config comes from, for messages."""
+    profile = task_profile()
+    base = f"{SBX_PROJECT}/config"
+    return f"{base} + {profile_file(SBX_PROJECT, profile)}" if profile else base
 
 
 def conf_all(key: str) -> list[str]:
-    config = SBX_PROJECT / "config"
-    if not config.is_file():
-        return []
-    prefix = re.compile(r"^\s*" + re.escape(key) + r"\s*=\s*")
-    values = []
-    for line in split_lines(config.read_text()):
-        m = prefix.match(line)
-        if m:
-            values.append(line[m.end() :].rstrip())
-    return values
+    return [value for k, value in config_pairs() if k == key]
 
 
 def conf_get(key: str, default: str = "") -> str:
@@ -196,11 +243,11 @@ def task_name() -> str:
     return os.path.basename(top_dir) if "/.worktrees/" in top_dir else "main"
 
 
-_bus_dirs: dict[tuple[str, str], Path] = {}
+_bus_dirs: dict[tuple[str, str], Path | None] = {}
 
 
-def bus_dir() -> Path:
-    """<clone>/.git/sbx/<task>.
+def find_bus_dir() -> Path | None:
+    """<clone>/.git/sbx/<task>, or None outside a git worktree.
 
     Bus state lives in the shared git dir: every worktree of the clone sees it,
     git ignores it, and it survives container restarts (it's on the clone).
@@ -213,10 +260,15 @@ def bus_dir() -> Path:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        if common.returncode != 0:
-            die("not in a git worktree")
-        _bus_dirs[key] = Path(common.stdout.rstrip("\n")) / "sbx" / task_name()
+        _bus_dirs[key] = Path(common.stdout.rstrip("\n")) / "sbx" / task_name() if common.returncode == 0 else None
     return _bus_dirs[key]
+
+
+def bus_dir() -> Path:
+    bus = find_bus_dir()
+    if bus is None:
+        die("not in a git worktree")
+    return bus
 
 
 # ---- task state (one small file per key under <bus>/state/) -----------------
