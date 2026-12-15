@@ -114,7 +114,7 @@ def run_tests(expect: str, files: list[str]) -> bool:
     """
     template = lib.conf_get("test_only")
     if not template:
-        lib.die(f"no 'test_only' in {lib.SBX_PROJECT}/config")
+        lib.die(f"no 'test_only' in {lib.config_label()}")
     ok = True
     if "{file}" in template:
         for f in files:
@@ -192,7 +192,7 @@ def cmd_defensive(args: list[str]) -> int:
 def cmd_green(args: list[str]) -> int:
     build, test = lib.conf_get("build"), lib.conf_get("test")
     if not test:
-        lib.die(f"no 'test' in {lib.SBX_PROJECT}/config")
+        lib.die(f"no 'test' in {lib.config_label()}")
     ok = True
     if build:
         ok = run_step("build", build) and ok

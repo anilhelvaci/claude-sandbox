@@ -53,6 +53,19 @@ test_only = forge test --match-path {file}
 # Takes effect with 'sbx firewall <name>'.
 # host_ports = 8545
 
+# Setup hooks: prepare a new task's worktree (a fresh checkout: no node_modules, empty
+# submodules), in its root, once, when 'sbx tdd' or 'sbx agent' creates it. setup_host
+# runs on your Mac (.git/config is read-only inside), then setup in the container.
+# Repeatable; 'sbx setup <name> <task>' reruns them.
+# setup_host = git submodule update --init --recursive
+# setup = yarn install
+
+# Profiles: a task can use project/profiles/<profile>.config (same keys) on top of this
+# file: 'sbx tdd <name> <task> --profile <profile> "<spec>"'. A key the profile sets
+# replaces this file's values for it, except env, protected and scratch, which add.
+# Keep what every task shares here (host_ports is read from here only); put each
+# stack's root, paths, gate commands, skills.<role> and setup in its profile.
+
 # Proxy: stands in for you on escalations (roles/proxy.md), deciding direction and
 # handing the turn on with binding instructions. Off unless 'on'; reread every tick.
 # proxy_grace: seconds an escalation waits for you first; proxy_max: decisions per task

@@ -25,6 +25,7 @@ Three layers, as in garden:
   2. the project's stack skills wired to the role (config 'skills.<role>'), each with
      the description from its SKILL.md, or a NOT INSTALLED warning
   3. the project's notes for the role ($SBX_PROJECT/<role>.md) and the gate config
+     (the sandbox's config, with the task's profile on top if it has one)
 Roles stay stack-agnostic; the specialization is all in the project layer. It ends
 with the role, the task and the worktree.
 """
@@ -80,12 +81,15 @@ def main() -> int:
     if notes.is_file():
         out.write(f"\n## Project notes for the {role}\n\n")
         out.write(notes.read_text())
-    config = lib.SBX_PROJECT / "config"
-    if config.is_file():
-        out.write("\n## Project gate config (read-only; what `gate` runs)\n\n```\n")
-        for line in lib.split_lines(config.read_text()):
-            if line.strip() and not line.lstrip().startswith("#"):
-                out.write(line + "\n")
+    pairs = lib.config_pairs()
+    if pairs:
+        profile = lib.task_profile()
+        source = (
+            f"the sandbox's config with the task's profile '{profile}' on top" if profile else "the sandbox's config"
+        )
+        out.write(f"\n## Project gate config (read-only; what `gate` runs; {source})\n\n```\n")
+        for key, value in pairs:
+            out.write(f"{key} = {value}\n")
         out.write("```\n")
 
     out.write(f"\n# You\n\nRole: {role}. Task: {lib.task_name()}. Worktree: {os.getcwd()}.\n")
