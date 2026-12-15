@@ -44,8 +44,8 @@ alias sbx=~/claude-sandbox/sbx
 sbx build                                   # once (and again to update Claude Code)
 sbx new proto ~/code/some-repo          # clone + start container (firewall on)
 sbx login proto                             # once; the login is shared by all sandboxes
-sbx agent proto api "build the REST API"    # agent on branch agent/api in .worktrees/api
-sbx agent proto ui  "build the frontend"
+sbx agent proto api --from host/main "build the REST API"   # branch agent/api in .worktrees/api
+sbx agent proto ui  --from host/main "build the frontend"
 sbx attach proto                            # watch: Ctrl-b <n> switch window, Ctrl-b d detach
 ```
 
@@ -87,16 +87,17 @@ claude-sandbox/bin, roles, skills    ── ro ──►  /opt/sbx/{bin,roles,sk
    are no git credentials inside.
 2. **Log in once.** `sbx login proto` opens Claude Code. Log in, then exit. The login lives
    in a Docker volume shared by every sandbox.
-3. **Start agents.** `sbx agent proto api "build the REST API"` creates `.worktrees/api` on
+3. **Start agents.** `sbx agent proto api --from host/main "build the REST API"` creates `.worktrees/api` on
    branch `agent/api` (or reuses it) and starts claude there with your prompt. Anything
    after the task goes to claude, e.g. `--model opus`. Omit the task to work in the main
    checkout. When claude exits, the window drops to a bash shell so you can see what
    happened.
 
-   A new task's branch starts from the main checkout's upstream (`host/<branch>`),
-   fetched first: it has your latest commits without you updating the clone. `--from
-   <ref>` starts it elsewhere (a branch, `host/<other>`, a tag or a sha). The new
-   worktree then runs the config's setup hooks (see [Profiles and setup](#profiles-and-setup)).
+   A new task names its base with `--from <ref>`: there's no implicit one. A remote
+   branch (`host/<branch>`) is fetched first, so the task has your latest commits
+   without you updating the clone; a local branch, tag or sha works too. Without
+   `--from`, a new task is refused with the list of remote branches. The new worktree
+   then runs the config's setup hooks (see [Profiles and setup](#profiles-and-setup)).
 4. **Watch and steer.** `sbx attach proto` puts you in the fleet: `Ctrl-b <n>` or
    `Ctrl-b w` switches windows, `Ctrl-b d` detaches (the agents keep running). Open
    `~/sandboxes/proto/repo` in your editor; you and the agents see each other's
@@ -117,7 +118,7 @@ assayer, builder and jury panel:
 ```sh
 sbx skills proto add x-ray fizz solidity-auditor   # stack skills this sandbox's agents see
 $EDITOR ~/sandboxes/proto/project/config  # gate commands, test paths, seats, skills per role
-sbx tdd proto vault "implement docs/vault-spec.md"  # tester + builder + reviewer on .worktrees/vault
+sbx tdd proto vault --from host/main "implement docs/vault-spec.md"  # tester + builder + reviewer on .worktrees/vault
 sbx inbox proto                                    # escalations and "done" reports for you
 sbx bus proto vault status                         # whose turn, round, last panel
 ```
@@ -174,7 +175,7 @@ skills each role is told to use.
 - `project/config` is the sandbox's **base** config: what every task shares
   (`host_ports`, the proxy, common `protected` paths, `env`).
 - `project/profiles/<profile>.config` holds a stack's settings, in the same format.
-  `sbx tdd proto sdk --profile js "..."` (or `sbx agent ... --profile js`) records the
+  `sbx tdd proto sdk --profile js --from host/main "..."` (or `sbx agent ... --profile js`) records the
   profile in the task's bus state, so the bus, gate, panel, proxy, atlas and `sbx
   resume` all see it without being told again. A task keeps its profile.
 - The task's **effective** config is the base with the profile on top: a key the
@@ -374,7 +375,7 @@ Every command has its own help: `sbx help <command>` or `sbx <command> --help`.
 | `sbx new <name> <src> [branch]` | Clone `<src>` into `$SBX_HOME/<name>/repo` and start its container |
 | `sbx login <name>` | Start claude to log in (once; the login is shared by all sandboxes) |
 | `sbx agent <name> [task] [--role R] [--profile P] [--from REF] [claude args...]` | Start an agent in a tmux window, in `.worktrees/<task>` on `agent/<task>` (no task: the main checkout). `--role tester\|builder\|reviewer` joins the task's team; `--profile` and `--from` as for `tdd` |
-| `sbx tdd <name> <task> [--profile P] [--from REF] <spec>` | Start a tester, builder and reviewer team on one task. A new task branches from the freshly fetched upstream (or `REF`), takes profile `P`, then runs the setup hooks |
+| `sbx tdd <name> <task> [--profile P] [--from REF] <spec>` | Start a tester, builder and reviewer team on one task. A new task needs `--from REF` (a remote branch is fetched first), takes profile `P`, then runs the setup hooks |
 | `sbx setup <name> <task> [--profile P]` | Rerun a task's setup hooks; `--profile` first gives a task without one a profile |
 | `sbx resume <name> [task]` | Bring a team back after `sbx stop` or a restart (no task: every unfinished one) |
 | `sbx bus <name> <task> <bus args>` | The task's bus, as the maintainer (`status`, `read`, `send`, `handoff`, `done`, `log`) |

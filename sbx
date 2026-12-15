@@ -233,16 +233,34 @@ def start_container(name: str) -> None:
     run(*cmd, *args, SBX_IMAGE, quiet=True)
 
 
-def task_base(name: str, from_ref: str = "") -> str:
-    """Where a new task branches from: <from_ref>, else the main checkout's upstream
-    (e.g. host/main), else its HEAD. A remote-tracking ref is fetched first, so a
-    new task starts from the latest work without updating the main checkout."""
-    repo = str(repo_dir(name))
-    ref = from_ref or output(
-        "git", "-C", repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", check=False
+def is_new_task(name: str, task: str) -> bool:
+    """True if <task> has neither a worktree nor an agent/<task> branch yet."""
+    repo = repo_dir(name)
+    return not (repo / ".worktrees" / task).is_dir() and not succeeds(
+        "git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/agent/{task}"
     )
+
+
+def need_base(name: str, task: str, from_ref: str) -> None:
+    """A new task names its base: no implicit one (the main checkout's branch or upstream)."""
+    if from_ref or not is_new_task(name, task):
+        return
+    branches = output("git", "-C", str(repo_dir(name)), "branch", "-r", "--format=%(refname:short)", check=False)
+    listed = "".join(f"\n  {b}" for b in branches.split("\n") if b and not b.endswith("/HEAD"))
+    die(
+        f"new task '{task}' needs a base: --from <ref> (a remote branch, fetched first; or a branch, tag or sha)"
+        + (f"\nremote branches in the clone:{listed}" if listed else "")
+    )
+
+
+def task_base(name: str, from_ref: str) -> str:
+    """Where a new task branches from: <from_ref>, required. A remote-tracking ref
+    (e.g. host/main) is fetched first, so the task starts from the latest work
+    without updating the main checkout."""
+    repo = str(repo_dir(name))
+    ref = from_ref
     if not ref:
-        return "HEAD"
+        die("a new task needs --from <ref>")
     remote = ref.split("/", 1)[0]
     if "/" in ref and remote in output("git", "-C", repo, "remote", check=False).split():
         if subprocess.run(["git", "-C", repo, "fetch", "--quiet", remote], stdout=sys.stderr).returncode != 0:
@@ -412,7 +430,8 @@ def cmd_new(args: list[str]) -> int:
     ensure_running(name)
     print(f"sandbox '{name}' ready: {repo} (firewall {'on' if firewall_on(name) else 'OFF'})")
     print(f"  sbx login {name}          log Claude in (once for all sandboxes)")
-    print(f"  sbx agent {name} <task>   start an agent in its own worktree")
+    base = output("git", "-C", str(repo), "rev-parse", "--abbrev-ref", "@{upstream}", check=False) or "<ref>"
+    print(f"  sbx agent {name} <task> --from {base}   start an agent in its own worktree")
     print(f"  sbx attach {name}         watch the fleet (tmux)")
     return 0
 
@@ -428,6 +447,8 @@ def cmd_agent(args: list[str]) -> int:
     role = opts.get("--role", "")
     if not task and opts:
         die("--role, --profile and --from need a task (a worktree)")
+    if task:
+        need_base(name, task, opts.get("--from", ""))
     ensure_running(name)
     c = cname(name)
     if not task:
@@ -480,6 +501,7 @@ def cmd_tdd(args: list[str]) -> int:
         die('usage: sbx tdd <name> <task> [--profile P] [--from REF] "<spec, or a path to it in the repo>"')
     if task == "main":
         die("'main' is the main checkout's name; give the task another name")
+    need_base(name, task, opts.get("--from", ""))
     ensure_running(name)
     prepare_task(name, task, opts.get("--profile", ""), opts.get("--from", ""))
     idle = idle_prompt(task)
@@ -1019,10 +1041,8 @@ COMMANDS = [
 
           task          the agent works in .worktrees/<task> on branch agent/<task>
                         (created from the host if needed; an existing branch is
-                        reused). A new branch starts from the main checkout's
-                        upstream (e.g. host/main), fetched first, so it has the
-                        latest work without updating the main checkout. A new
-                        worktree runs the config's setup hooks ('sbx help setup').
+                        reused). A new task needs --from. A new worktree runs
+                        the config's setup hooks ('sbx help setup').
                         Omit the task to work in the main checkout (window 'main').
           --role R      tester, builder or reviewer: join the task's team. Starts
                         the task's bus (bus init), names the window <task>-<role>,
@@ -1030,8 +1050,10 @@ COMMANDS = [
                         (role-prompt R) to claude's system prompt.
           --profile P   the task works with project/profiles/P.config on top of the
                         sandbox's config (recorded once; a task keeps its profile).
-          --from REF    a new task's branch starts here instead: a branch, remote
-                        branch (fetched first), tag or sha.
+          --from REF    required for a new task: its branch starts here. A remote
+                        branch (e.g. host/main, fetched first, so the task has the
+                        latest work without updating the main checkout), a branch,
+                        tag or sha. Ignored (with a warning) for an existing task.
           claude args   everything else goes to claude, e.g. the first prompt.
 
         The options come right after the task, in any order, and need one.
@@ -1040,8 +1062,8 @@ COMMANDS = [
         happened. Prints the worktree and branch; watch it with 'sbx attach'.
 
         examples:
-          sbx agent proto api "build the REST API"
-          sbx agent proto ui --model opus "build the frontend"
+          sbx agent proto api --from host/main "build the REST API"
+          sbx agent proto ui --from host/main --model opus "build the frontend"
           sbx agent proto vault --role reviewer "join the team"
           sbx agent proto sdk --profile js --from host/develop "build the client"
           sbx agent proto
@@ -1058,16 +1080,16 @@ COMMANDS = [
         who holds the first turn and gets <spec>: the spec itself, or a path to it in
         the repo. If the config says 'proxy = on', also starts the proxy.
 
-        A new task's worktree is set up first, as 'sbx agent' does: a branch from the
-        freshly fetched upstream (or --from REF), the profile (--profile P: the task
-        uses project/profiles/P.config on top of the sandbox's config, for good),
-        then the setup hooks.
+        A new task's worktree is set up first, as 'sbx agent' does: a branch from
+        --from REF (required for a new task; a remote branch is fetched first), the
+        profile (--profile P: the task uses project/profiles/P.config on top of the
+        sandbox's config, for good), then the setup hooks.
 
         Then follow along with 'sbx attach', 'sbx inbox' and 'sbx bus <name> <task> status'.
 
         examples:
-          sbx tdd proto vault "implement docs/vault-spec.md"
-          sbx tdd proto sdk --profile js "implement docs/sdk-spec.md"
+          sbx tdd proto vault --from host/main "implement docs/vault-spec.md"
+          sbx tdd proto sdk --profile js --from host/develop "implement docs/sdk-spec.md"
         """,
         cmd_tdd,
     ),
